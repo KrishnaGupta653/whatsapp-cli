@@ -1,0 +1,43 @@
+{
+  "name": "whatsapp-cli",
+  "version": "2.0.0",
+  "description": "Elite production-grade WhatsApp terminal client — live chat, media, bot engine, automation",
+  "main": "src/index.js",
+  "bin": {
+    "wa": "./bin/wa.js"
+  },
+  "type": "module",
+  "scripts": {
+    "start": "node bin/wa.js",
+    "repl": "node bin/wa.js repl",
+    "dev": "WA_DEBUG=1 node bin/wa.js repl",
+    "chat": "node bin/wa.js chat",
+    "watch": "node bin/wa.js watch",
+    "bot": "node bin/wa.js bot",
+    "setup": "node scripts/setup.js"
+  },
+  "dependencies": {
+    "whatsapp-web.js": "^1.23.0",
+    "qrcode-terminal": "^0.12.0",
+    "commander": "^11.1.0",
+    "chalk": "^5.3.0",
+    "ora": "^7.0.1",
+    "better-sqlite3": "^9.4.3",
+    "dayjs": "^1.11.10",
+    "puppeteer": "^21.6.1",
+    "chokidar": "^3.5.3",
+    "dotenv": "^16.3.1",
+    "node-cache": "^5.1.2",
+    "open": "^9.1.0",
+    "p-queue": "^8.0.1",
+    "p-retry": "^6.2.0",
+    "mime-types": "^2.1.35",
+    "axios": "^1.6.7",
+    "filesize": "^10.1.1"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": ["whatsapp", "cli", "terminal", "chat", "bot", "automation", "media"],
+  "license": "MIT"
+}

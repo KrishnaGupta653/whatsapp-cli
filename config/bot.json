@@ -1,0 +1,34 @@
+{
+  "rules": [
+    {
+      "name": "Auto-reply when away",
+      "enabled": false,
+      "dmsOnly": true,
+      "reply": "Hey {name}! I'm currently away and will reply soon. 👋",
+      "stopOnMatch": true
+    },
+    {
+      "name": "Urgent keyword",
+      "enabled": true,
+      "keyword": "urgent",
+      "dmsOnly": false,
+      "reply": "⚡ Got your urgent message, {name}! Responding ASAP.",
+      "stopOnMatch": false
+    },
+    {
+      "name": "After-hours reply",
+      "enabled": false,
+      "dmsOnly": true,
+      "timeWindow": { "from": "18:00", "to": "09:00" },
+      "reply": "Thanks {name}! Our hours are 9AM–6PM. We'll respond then. 🕘"
+    },
+    {
+      "name": "Greeting handler",
+      "enabled": false,
+      "regex": "^(hey|hello|hi|hola|sup|howdy)\\b",
+      "reply": "Hey {name}! 👋 How can I help you today?",
+      "stopOnMatch": true
+    }
+  ],
+  "plugins": []
+}

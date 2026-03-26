@@ -1,0 +1,7 @@
+.wwebjs_auth/
+.wwebjs_cache/
+data/
+logs/
+node_modules/
+.env
+*.bak.log
