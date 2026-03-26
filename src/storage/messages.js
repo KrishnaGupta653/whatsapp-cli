@@ -5,16 +5,13 @@
 
 import fs from 'fs';
 import path from 'path';
-import { fileURLToPath } from 'url';
 import { logger } from '../core/logger.js';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR  = path.join(__dirname, '../../data');
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+import { ensureDataDir, getDataDir } from '../core/paths.js';
 
 // ─── SQLite with safe dynamic import ──────────────────────────────────────────
 let Database = null;
 let useSQLite = false;
+let _initPromise = null;
 
 async function _tryLoadSQLite() {
   try {
@@ -25,12 +22,17 @@ async function _tryLoadSQLite() {
     logger.debug('better-sqlite3 unavailable — using JSON storage fallback');
   }
 }
-await _tryLoadSQLite();
+
+async function _ensureInitialized() {
+  if (_initPromise) return _initPromise;
+  _initPromise = _tryLoadSQLite();
+  return _initPromise;
+}
 
 // ─── SQLite Store ──────────────────────────────────────────────────────────────
 class SQLiteStore {
   constructor() {
-    this.db = new Database(path.join(DATA_DIR, 'messages.db'));
+    this.db = new Database(path.join(getDataDir(), 'messages.db'));
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('synchronous = NORMAL');
     this.db.exec(`
@@ -120,8 +122,11 @@ class SQLiteStore {
 // ─── JSON Store fallback ───────────────────────────────────────────────────────
 class JSONStore {
   constructor() {
-    this._file = path.join(DATA_DIR, 'messages.json');
+    this._file = path.join(getDataDir(), 'messages.json');
     this._data = {};
+    this._flushTimeout = null;
+    this._isFlushPending = false;
+    
     try {
       if (fs.existsSync(this._file))
         this._data = JSON.parse(fs.readFileSync(this._file, 'utf-8'));
@@ -129,7 +134,23 @@ class JSONStore {
   }
 
   _flush() {
-    try { fs.writeFileSync(this._file, JSON.stringify(this._data)); } catch (_) {}
+    // Debounce flush operations to avoid blocking the event loop
+    if (this._flushTimeout) {
+      clearTimeout(this._flushTimeout);
+    }
+    
+    this._flushTimeout = setTimeout(async () => {
+      if (this._isFlushPending) return; // Already flushing
+      
+      this._isFlushPending = true;
+      try {
+        await fs.promises.writeFile(this._file, JSON.stringify(this._data));
+      } catch (err) {
+        logger.debug(`JSON store flush error: ${err.message}`);
+      }
+      this._isFlushPending = false;
+      this._flushTimeout = null;
+    }, 500); // 500ms debounce
   }
 
   save(msg) {
@@ -180,7 +201,21 @@ class JSONStore {
     return { total, chats };
   }
 
-  close() {}
+  async close() {
+    // Ensure any pending flush completes before closing
+    if (this._flushTimeout) {
+      clearTimeout(this._flushTimeout);
+      if (!this._isFlushPending) {
+        this._isFlushPending = true;
+        try {
+          await fs.promises.writeFile(this._file, JSON.stringify(this._data));
+        } catch (err) {
+          logger.debug(`JSON store final flush error: ${err.message}`);
+        }
+        this._isFlushPending = false;
+      }
+    }
+  }
 }
 
 function _row2msg(row) {
@@ -201,13 +236,58 @@ function _row2msg(row) {
 
 export class MessageStore {
   constructor() {
-    this._store = useSQLite ? new SQLiteStore() : new JSONStore();
+    this._store = null;
+    this._ready = false;
   }
-  save(msg)                    { return this._store.save(msg); }
-  updateAck(id, ack)           { return this._store.updateAck(id, ack); }
-  getMessages(chatId, limit)   { return this._store.getMessages(chatId, limit); }
-  search(chatId, query, limit) { return this._store.search(chatId, query, limit); }
-  getRecentChats(limit)        { return this._store.getRecentChats(limit); }
-  stats()                      { return this._store.stats(); }
-  close()                      { return this._store.close(); }
+
+  async _ensureReady() {
+    if (this._ready) return;
+    await _ensureInitialized();
+    ensureDataDir();
+    this._store = useSQLite ? new SQLiteStore() : new JSONStore();
+    this._ready = true;
+  }
+
+  async save(msg) {
+    await this._ensureReady();
+    return this._store.save(msg);
+  }
+
+  async updateAck(id, ack) {
+    await this._ensureReady();
+    return this._store.updateAck(id, ack);
+  }
+
+  async getMessages(chatId, limit) {
+    await this._ensureReady();
+    return this._store.getMessages(chatId, limit);
+  }
+
+  async search(chatId, query, limit) {
+    await this._ensureReady();
+    return this._store.search(chatId, query, limit);
+  }
+
+  async getRecentChats(limit) {
+    await this._ensureReady();
+    return this._store.getRecentChats(limit);
+  }
+
+  async stats() {
+    await this._ensureReady();
+    return this._store.stats();
+  }
+
+  async close() {
+    if (this._store) {
+      return this._store.close();
+    }
+  }
+}
+
+// Factory function for creating initialized MessageStore
+export async function createMessageStore() {
+  const store = new MessageStore();
+  await store._ensureReady();
+  return store;
 }

@@ -45,11 +45,6 @@ export function cursorUp(n = 1) {
   }
 }
 
-export function redrawPrompt(promptStr, partial = '') {
-  clearLine();
-  process.stdout.write(promptStr + partial);
-}
-
 export function printAbovePrompt(line, promptStr, currentInput = '') {
   clearLine();
   process.stdout.write(line + '\n');
@@ -95,4 +90,13 @@ export function truncate(str, width) {
 export function pad(str, width) {
   const s = truncate(String(str || ''), width);
   return s.padEnd(width);
+}
+
+/** @param {import('readline').Interface} rl */
+export function confirmYesNo(rl, question) {
+  return new Promise((resolve) => {
+    rl.question(question, (answer) => {
+      resolve(/^y(es)?$/i.test(String(answer).trim()));
+    });
+  });
 }

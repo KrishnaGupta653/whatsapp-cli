@@ -9,7 +9,14 @@ import path from "path";
 import { fileURLToPath } from "url";
 import chalk from "chalk";
 import chokidar from "chokidar";
-import { getOrCreateClient, safeSend } from "../core/client.js";
+import {
+  getOrCreateClient,
+  safeSend,
+  destroyClient,
+  createDryRunClientProxy,
+  setBotDryRun,
+} from "../core/client.js";
+import { startScheduler, stopScheduler } from "../automation/scheduler.js";
 import { bus, EV } from "../core/events.js";
 import { logger } from "../core/logger.js";
 
@@ -21,6 +28,203 @@ const DEFAULT_CFG = path.join(__dirname, "../../config/bot.json");
 const _plugins = new Map(); // name → plugin object
 const _rules = []; // active automation rules
 const _cmdAlias = new Map(); // alias → plugin name
+
+/** ruleId → (chatId → last fired timestamp ms) */
+const _ruleCooldownLast = new Map();
+
+// ─── Session stats (in-memory; cleared each startBot) ───────────────────────────
+let _sessionStartedAt = 0;
+let _messagesProcessed = 0;
+/** ruleId → { displayName, matched, executed, lastFiredAt } */
+const _ruleStats = new Map();
+/** plugin name → { invoked, errors, lastInvokedAt } */
+const _pluginStats = new Map();
+
+function resetSessionStats() {
+  _sessionStartedAt = Date.now();
+  _messagesProcessed = 0;
+  _ruleStats.clear();
+  _pluginStats.clear();
+}
+
+function initRuleStatsEntry(ruleId, displayName) {
+  _ruleStats.set(ruleId, {
+    displayName,
+    matched: 0,
+    executed: 0,
+    lastFiredAt: null,
+  });
+}
+
+function initPluginStatsEntry(name) {
+  if (!_pluginStats.has(name)) {
+    _pluginStats.set(name, {
+      invoked: 0,
+      errors: 0,
+      lastInvokedAt: null,
+    });
+  }
+}
+
+function recordRuleMatched(ruleId) {
+  const s = _ruleStats.get(ruleId);
+  if (s) s.matched++;
+}
+
+function recordRuleExecuted(ruleId) {
+  const s = _ruleStats.get(ruleId);
+  if (!s) return;
+  s.executed++;
+  s.lastFiredAt = Date.now();
+}
+
+function recordPluginInvocation(name, hadError) {
+  initPluginStatsEntry(name);
+  const s = _pluginStats.get(name);
+  const now = Date.now();
+  s.invoked++;
+  s.lastInvokedAt = now;
+  if (hadError) s.errors++;
+}
+
+/**
+ * @param {object} params
+ * @returns {string[]}
+ */
+export function formatBotSessionStatsLines({
+  nowMs = Date.now(),
+  sessionStartedAt,
+  messagesProcessed,
+  rules,
+  plugins,
+}) {
+  const uptimeMs = Math.max(0, nowMs - sessionStartedAt);
+  const lines = [];
+  lines.push("─── Bot Session Stats ───");
+  lines.push(`Uptime: ${formatUptime(uptimeMs)}`);
+
+  if (messagesProcessed === 0) {
+    lines.push("No messages processed this session.");
+    return lines;
+  }
+
+  lines.push(`Messages processed: ${messagesProcessed}`);
+  lines.push("");
+  lines.push("Rules:");
+  const ruleNameW = rules.reduce((w, r) => Math.max(w, r.name.length), 0);
+  for (const r of rules) {
+    const pad = " ".repeat(Math.max(1, ruleNameW - r.name.length + 4));
+    let line = `    ${r.name}${pad}matched: ${r.matched}   executed: ${r.executed}`;
+    if (r.lastFiredAt != null) {
+      line += `  last: ${formatTimeHm(r.lastFiredAt)}`;
+    }
+    lines.push(line);
+  }
+  lines.push("");
+  lines.push("Plugins:");
+  const plugNameW = plugins.reduce((w, p) => Math.max(w, p.name.length), 0);
+  for (const p of plugins) {
+    const pad = " ".repeat(Math.max(1, plugNameW - p.name.length + 4));
+    lines.push(
+      `    ${p.name}${pad}invoked: ${p.invoked}   errors: ${p.errors}`,
+    );
+  }
+  return lines;
+}
+
+function formatUptime(ms) {
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const h = Math.floor(m / 60);
+  const minRem = m % 60;
+  if (h === 0) return `${m}m`;
+  if (minRem === 0) return `${h}h`;
+  return `${h}h ${minRem}m`;
+}
+
+function formatTimeHm(tsMs) {
+  const d = new Date(tsMs);
+  const h = String(d.getHours()).padStart(2, "0");
+  const min = String(d.getMinutes()).padStart(2, "0");
+  return `${h}:${min}`;
+}
+
+function getOwnJidSerialized(client) {
+  try {
+    const w = client?.info?.wid;
+    if (!w) return null;
+    if (w._serialized) return w._serialized;
+    const u = w.user;
+    const s = w.server || "c.us";
+    if (u) return `${u}@${s}`;
+  } catch (_) {}
+  return null;
+}
+
+function printBotSessionStats() {
+  const rules = _rules.map((rule) => {
+    const s = _ruleStats.get(rule._ruleId);
+    return {
+      name: s.displayName,
+      matched: s.matched,
+      executed: s.executed,
+      lastFiredAt: s.lastFiredAt,
+    };
+  });
+  const plugins = [..._pluginStats.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([name, s]) => ({
+      name,
+      invoked: s.invoked,
+      errors: s.errors,
+    }));
+  const lines = formatBotSessionStatsLines({
+    sessionStartedAt: _sessionStartedAt,
+    messagesProcessed: _messagesProcessed,
+    rules,
+    plugins,
+  });
+  console.log("\n" + lines.join("\n") + "\n");
+}
+
+/**
+ * @param {object} rule
+ * @param {string} ruleId
+ * @param {string} chatId
+ * @param {number} [nowMs]
+ * @param {Map<string, Map<string, number>>} [map]
+ */
+export function ruleCooldownBlocksExecution(
+  rule,
+  ruleId,
+  chatId,
+  nowMs = Date.now(),
+  map = _ruleCooldownLast,
+) {
+  const sec = Number(rule.cooldown);
+  if (!Number.isFinite(sec) || sec <= 0) return false;
+  const byChat = map.get(ruleId);
+  const t = byChat?.get(chatId);
+  if (t == null) return false;
+  return nowMs - t < sec * 1000;
+}
+
+/**
+ * @param {string} ruleId
+ * @param {string} chatId
+ * @param {number} [nowMs]
+ * @param {Map<string, Map<string, number>>} [map]
+ */
+export function recordRuleCooldownFire(
+  ruleId,
+  chatId,
+  nowMs = Date.now(),
+  map = _ruleCooldownLast,
+) {
+  if (!map.has(ruleId)) map.set(ruleId, new Map());
+  map.get(ruleId).set(chatId, nowMs);
+}
 
 // ─── Config loading ─────────────────────────────────────────────────────────────
 function loadConfig(cfgPath) {
@@ -70,15 +274,19 @@ async function loadPlugin(pluginPath) {
       ...plugin,
       name: safeName,
       handler: async (msg, client, cfg) => {
+        let hadError = false;
         try {
           await plugin.handler(msg, client, cfg);
         } catch (err) {
+          hadError = true;
           logger.error(`Plugin "${safeName}" error: ${err.message}`);
         }
+        recordPluginInvocation(safeName, hadError);
       },
     };
 
     _plugins.set(safeName, isolated);
+    initPluginStatsEntry(safeName);
     if (plugin.aliases) {
       for (const a of plugin.aliases) _cmdAlias.set(a.toLowerCase(), safeName);
     }
@@ -167,6 +375,11 @@ async function executeRule(client, msg, rule) {
         .handler(msg, client, rule.pluginConfig || {});
     }
     bus.emit(EV.RULE_EXECUTED, { rule: rule.name, chatId: msg.chatId });
+    recordRuleExecuted(rule._ruleId);
+    const cd = Number(rule.cooldown);
+    if (Number.isFinite(cd) && cd > 0 && rule._ruleId) {
+      recordRuleCooldownFire(rule._ruleId, msg.chatId);
+    }
   } catch (err) {
     logger.error(`Rule "${rule.name}" execution error: ${err.message}`);
   }
@@ -175,18 +388,30 @@ async function executeRule(client, msg, rule) {
 // ─── Main bot engine ─────────────────────────────────────────────────────────────
 export async function startBot(opts = {}) {
   const config = loadConfig(opts.config || DEFAULT_CFG);
+  resetSessionStats();
   logger.info("Starting bot engine…");
 
-  const client = await getOrCreateClient();
+  setBotDryRun(!!opts.dryRun);
+  const waClient = await getOrCreateClient();
+  const ownJidSerialized = getOwnJidSerialized(waClient);
+  const client = opts.dryRun
+    ? createDryRunClientProxy(waClient)
+    : waClient;
+  startScheduler();
   await loadAllPlugins(config);
+  for (const name of _plugins.keys()) initPluginStatsEntry(name);
 
   // Build rules
   _rules.length = 0;
-  for (const rule of config.rules || []) {
-    if (rule.enabled !== false) {
-      _rules.push(rule);
-      logger.debug(`Rule: ${rule.name || "(unnamed)"}`);
-    }
+  _ruleCooldownLast.clear();
+  const cfgRules = config.rules || [];
+  for (let i = 0; i < cfgRules.length; i++) {
+    const rule = cfgRules[i];
+    if (rule.enabled === false) continue;
+    const ruleId = rule.id != null ? String(rule.id) : `rule-${i}`;
+    _rules.push({ ...rule, _ruleId: ruleId });
+    initRuleStatsEntry(ruleId, rule.name || "(unnamed)");
+    logger.debug(`Rule: ${rule.name || "(unnamed)"}`);
   }
 
   // ── Hot reload ───────────────────────────────────────────────────────────────
@@ -211,6 +436,7 @@ export async function startBot(opts = {}) {
     watcher.on("unlink", (fp) => {
       const name = path.basename(fp, ".js");
       _plugins.delete(name);
+      _pluginStats.delete(name);
       logger.info(`Plugin removed: ${name}`);
     });
     logger.info(`Hot reload ON — watching ${PLUGINS_DIR}`);
@@ -219,13 +445,21 @@ export async function startBot(opts = {}) {
   // ── Message handler ───────────────────────────────────────────────────────────
   const handler = async (msg) => {
     if (msg.fromMe) return;
+    const senderJid = msg.raw?.author || msg.from;
+    if (ownJidSerialized && senderJid === ownJidSerialized) return;
+    _messagesProcessed++;
 
     // Automation rules
     for (const rule of _rules) {
-      if (matchesRule(msg, rule)) {
-        await executeRule(client, msg, rule);
-        if (rule.stopOnMatch) break;
+      if (!matchesRule(msg, rule)) continue;
+      recordRuleMatched(rule._ruleId);
+      if (
+        ruleCooldownBlocksExecution(rule, rule._ruleId, msg.chatId)
+      ) {
+        continue;
       }
+      await executeRule(client, msg, rule);
+      if (rule.stopOnMatch) break;
     }
 
     // Plugin command routing: /cmd args
@@ -241,6 +475,11 @@ export async function startBot(opts = {}) {
 
   bus.on(EV.MSG_INCOMING, handler);
 
+  if (opts.dryRun) {
+    console.log(
+      chalk.yellow.bold("\n  ⚠  DRY RUN MODE — no messages will be sent\n"),
+    );
+  }
   console.log("\n" + chalk.bold.greenBright("  ✔  Bot Engine Running"));
   console.log(
     chalk.dim(
@@ -253,11 +492,22 @@ export async function startBot(opts = {}) {
   console.log(chalk.dim("  Listening… Press Ctrl+C to stop.\n"));
 
   await new Promise((resolve) => {
-    process.once("SIGINT", async () => {
+    const shutdown = async () => {
+      printBotSessionStats();
+      stopScheduler();
+      setBotDryRun(false);
       bus.removeListener(EV.MSG_INCOMING, handler);
       if (watcher) await watcher.close();
+      try {
+        await destroyClient();
+      } catch (err) {
+        logger.debug(`Error during client cleanup: ${err.message}`);
+      }
       logger.info("Bot engine stopped.");
       resolve();
-    });
+    };
+    
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
   });
 }

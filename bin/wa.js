@@ -3,11 +3,20 @@
  * WhatsApp CLI v2 — Entry point
  */
 
-import { program } from 'commander';
-import { createRequire } from 'module';
+import chalk from 'chalk';
+import { program, Option } from 'commander';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import fs from 'fs';
+import { setProfileFromEnv } from '../src/core/paths.js';
+
+/** NO_COLOR + CLI flags — checked after dotenv so .env can set NO_COLOR. */
+function shouldDisableAnsi() {
+  const nc = process.env.NO_COLOR;
+  if (nc !== undefined && nc !== '') return true;
+  const argv = process.argv;
+  return argv.includes('--no-ansi') || argv.includes('--plain');
+}
 
 // Load .env if present
 try {
@@ -15,13 +24,59 @@ try {
   dotenv.config({ path: path.join(path.dirname(fileURLToPath(import.meta.url)), '../.env') });
 } catch (_) {}
 
+if (process.argv.some((a) => a === '--verbose' || a === '-v')) {
+  process.env.WA_VERBOSE = '1';
+}
+
+if (shouldDisableAnsi()) chalk.level = 0;
+
+/** Machine-readable JSON on stdout; plain log lines on stderr (see logger.js). */
+function enableJsonCliMode() {
+  process.env.WA_CLI_JSON = '1';
+  chalk.level = 0;
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf-8'));
 
 program
   .name('wa')
   .description('🟢 WhatsApp CLI v2 — Elite terminal client with live chat, media, bot & automation')
-  .version(pkg.version);
+  .version(pkg.version, '-V, --version')
+  .option('--profile <name>', 'Session profile (separate auth under .wa_auth/<name>, data under data/<name>)')
+  .option('-v, --verbose', 'Verbose debug logging (same as WA_DEBUG=1)')
+  .option('--no-ansi', 'Disable color and style output')
+  .option('--plain', 'Disable color and style output (alias for --no-ansi)');
+
+program.hook('preAction', (thisCommand) => {
+  const root =
+    thisCommand.parent && typeof thisCommand.parent.opts === 'function'
+      ? thisCommand.parent
+      : program;
+  let rootOpts = {};
+  try {
+    rootOpts = root.opts();
+  } catch (_) {
+    try {
+      rootOpts = program.opts();
+    } catch (_) {}
+  }
+  let cmdOpts = {};
+  try {
+    if (typeof thisCommand.opts === 'function') cmdOpts = thisCommand.opts();
+  } catch (_) {}
+  const verbose = rootOpts.verbose || cmdOpts.verbose;
+  const profile = rootOpts.profile || cmdOpts.profile;
+  if (verbose) process.env.WA_VERBOSE = '1';
+  if (profile) {
+    try {
+      setProfileFromEnv(profile);
+    } catch (e) {
+      console.error(e.message);
+      process.exit(1);
+    }
+  }
+});
 
 // ─── REPL ──────────────────────────────────────────────────────────────────────
 program.command('repl')
@@ -29,9 +84,14 @@ program.command('repl')
   .option('--no-banner', 'Skip welcome banner')
   .option('--debug',     'Enable debug logging')
   .action(async (opts) => {
-    if (opts.debug) process.env.WA_DEBUG = '1';
-    const { startREPL } = await import('../src/ui/repl.js');
-    await startREPL(opts);
+    try {
+      if (opts.debug) process.env.WA_DEBUG = '1';
+      const { startREPL } = await import('../src/ui/repl.js');
+      await startREPL(opts);
+    } catch (err) {
+      console.error(`REPL error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── CHAT ──────────────────────────────────────────────────────────────────────
@@ -39,9 +99,19 @@ program.command('chat <contact>')
   .description('Open real-time live chat session')
   .option('-n, --name <name>',    'Override display name')
   .option('-l, --history <n>',    'History messages to load', '30')
+  .option('--no-read',            'Do not mark chat as read (no read receipts)')
   .action(async (contact, opts) => {
-    const { startLiveChat } = await import('../src/ui/livechat.js');
-    await startLiveChat(contact, { name: opts.name, historyLimit: parseInt(opts.history) });
+    try {
+      const { startLiveChat } = await import('../src/ui/livechat.js');
+      await startLiveChat(contact, {
+        name: opts.name,
+        historyLimit: parseInt(opts.history),
+        noRead: opts.read === false,
+      });
+    } catch (err) {
+      console.error(`Chat error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── LIST ──────────────────────────────────────────────────────────────────────
@@ -49,39 +119,106 @@ program.command('list')
   .description('List recent chats')
   .option('-l, --limit <n>', 'Number of chats', '20')
   .option('--unread',        'Unread only')
+  .option('--json',          'Print JSON array to stdout (no ANSI)')
   .action(async (opts) => {
-    const { listChats } = await import('../src/commands/messaging.js');
-    await listChats(opts);
-    process.exit(0);
+    try {
+      if (opts.json) enableJsonCliMode();
+      const { listChats } = await import('../src/commands/messaging.js');
+      await listChats(opts);
+      process.exit(0);
+    } catch (err) {
+      console.error(`List error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── SEND ──────────────────────────────────────────────────────────────────────
 program.command('send <contact> <message>')
   .description('Send a text message')
   .option('-q, --quiet', 'Suppress output')
+  .option('--dry-run', 'Resolve contact and validate message but do not send')
   .action(async (contact, message, opts) => {
-    const { sendMessage } = await import('../src/commands/messaging.js');
-    await sendMessage(contact, message, opts);
-    process.exit(0);
+    try {
+      const { sendMessage } = await import('../src/commands/messaging.js');
+      await sendMessage(contact, message, opts);
+      process.exit(0);
+    } catch (err) {
+      console.error(`Send error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── SENDFILE ─────────────────────────────────────────────────────────────────
 program.command('sendfile <contact> <file> [caption]')
   .description('Send a media file or document')
   .action(async (contact, file, caption) => {
-    const { sendMedia } = await import('../src/commands/messaging.js');
-    await sendMedia(contact, file, caption);
-    process.exit(0);
+    try {
+      const { sendMedia } = await import('../src/commands/messaging.js');
+      await sendMedia(contact, file, caption);
+      process.exit(0);
+    } catch (err) {
+      console.error(`Send file error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── READ ──────────────────────────────────────────────────────────────────────
 program.command('read <contact>')
   .description('Read message history with a contact')
   .option('-l, --limit <n>', 'Messages to show', '30')
+  .option('--no-read', 'Do not mark chat as read (no read receipts)')
+  .option('--json', 'Print JSON array to stdout (no ANSI)')
   .action(async (contact, opts) => {
-    const { readMessages } = await import('../src/commands/messaging.js');
-    await readMessages(contact, opts);
-    process.exit(0);
+    try {
+      if (opts.json) enableJsonCliMode();
+      const { readMessages } = await import('../src/commands/messaging.js');
+      await readMessages(contact, {
+        limit: opts.limit,
+        noRead: opts.read === false,
+        json: opts.json,
+      });
+      process.exit(0);
+    } catch (err) {
+      console.error(`Read error: ${err.message}`);
+      process.exit(1);
+    }
+  });
+
+// ─── PROFILES ────────────────────────────────────────────────────────────────
+program.command('profiles')
+  .description('List session profiles (auth/data dirs) and last-connected hint')
+  .action(async () => {
+    try {
+      const { listProfiles } = await import('../src/commands/profiles.js');
+      await listProfiles();
+      process.exit(0);
+    } catch (err) {
+      console.error(`Profiles error: ${err.message}`);
+      process.exit(1);
+    }
+  });
+
+// ─── CONTACTS ────────────────────────────────────────────────────────────────
+program.command('contacts')
+  .description('List or search address-book contacts')
+  .option('-s, --search <query>', 'Case-insensitive substring on name or number')
+  .option('-l, --limit <n>', 'Max contacts to show', '30')
+  .option('--json', 'Print JSON array to stdout (no ANSI)')
+  .action(async (opts) => {
+    try {
+      if (opts.json) enableJsonCliMode();
+      const { listContacts } = await import('../src/commands/contacts.js');
+      await listContacts({
+        search: opts.search,
+        limit: opts.limit,
+        noAnsi: chalk.level === 0,
+        json: opts.json,
+      });
+      process.exit(0);
+    } catch (err) {
+      console.error(`Contacts error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── WATCH ─────────────────────────────────────────────────────────────────────
@@ -90,8 +227,13 @@ program.command('watch')
   .option('--groups',          'Include group messages')
   .option('--filter <keyword>','Filter by keyword')
   .action(async (opts) => {
-    const { watchMessages } = await import('../src/commands/watch.js');
-    await watchMessages(opts);
+    try {
+      const { watchMessages } = await import('../src/commands/watch.js');
+      await watchMessages(opts);
+    } catch (err) {
+      console.error(`Watch error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── BOT ───────────────────────────────────────────────────────────────────────
@@ -99,18 +241,31 @@ program.command('bot')
   .description('Start the automation bot engine')
   .option('-c, --config <path>', 'Bot config path', './config/bot.json')
   .option('--hot-reload',        'Enable plugin hot reload')
+  .option('--dry-run',           'Log sends only; do not deliver messages')
   .action(async (opts) => {
-    const { startBot } = await import('../src/bot/engine.js');
-    await startBot(opts);
+    try {
+      const { startBot } = await import('../src/bot/engine.js');
+      await startBot(opts);
+    } catch (err) {
+      console.error(`Bot error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── STATUS ────────────────────────────────────────────────────────────────────
 program.command('status')
   .description('Show connection status and session info')
-  .action(async () => {
-    const { showStatus } = await import('../src/commands/status.js');
-    await showStatus();
-    process.exit(0);
+  .option('--json', 'Print JSON object to stdout (no ANSI)')
+  .action(async (opts) => {
+    try {
+      if (opts.json) enableJsonCliMode();
+      const { showStatus } = await import('../src/commands/status.js');
+      await showStatus(opts);
+      process.exit(0);
+    } catch (err) {
+      console.error(`Status error: ${err.message}`);
+      process.exit(1);
+    }
   });
 
 // ─── LOGOUT ────────────────────────────────────────────────────────────────────
@@ -118,9 +273,21 @@ program.command('logout')
   .description('Safely logout and clear session')
   .option('-f, --force', 'No confirmation prompt')
   .action(async (opts) => {
-    const { logout } = await import('../src/commands/status.js');
-    await logout(opts);
+    try {
+      const { logout } = await import('../src/commands/status.js');
+      await logout(opts);
+      process.exit(0);
+    } catch (err) {
+      console.error(`Logout error: ${err.message}`);
+      process.exit(1);
+    }
   });
+
+for (const cmd of program.commands) {
+  cmd
+    .addOption(new Option('--no-ansi', 'Disable color and style output').hideHelp())
+    .addOption(new Option('--plain', 'Alias for --no-ansi').hideHelp());
+}
 
 // Default: no subcommand → launch REPL
 if (process.argv.length <= 2) process.argv.push('repl');

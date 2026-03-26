@@ -2,6 +2,113 @@
  * tests/messaging.test.js — Mock-based message send tests
  */
 
+import {
+  resolveContact,
+  resolveContactInteractive,
+} from "../src/core/client.js";
+import { isMessageTooOldToDeleteError } from "../src/commands/messaging.js";
+
+function mockWaClient({ contacts = [], chats = [] } = {}) {
+  return {
+    getContacts: async () => contacts,
+    getChats: async () => chats,
+  };
+}
+
+describe("resolveContact (groups + contacts)", () => {
+  test("passes @g.us JID through unchanged", async () => {
+    const client = mockWaClient();
+    await expect(resolveContact(client, "120301@g.us")).resolves.toBe(
+      "120301@g.us",
+    );
+  });
+
+  test("normalizes @c.us JID to Baileys @s.whatsapp.net", async () => {
+    const client = mockWaClient();
+    await expect(resolveContact(client, "441234567890@c.us")).resolves.toBe(
+      "441234567890@s.whatsapp.net",
+    );
+  });
+
+  test("resolves group chat by name substring", async () => {
+    const chats = [
+      {
+        isGroup: true,
+        name: "Family Group",
+        id: { _serialized: "grp111@g.us" },
+      },
+      {
+        isGroup: false,
+        name: "Other",
+        id: { _serialized: "999@c.us" },
+      },
+    ];
+    const client = mockWaClient({ contacts: [], chats });
+    await expect(resolveContact(client, "Family")).resolves.toBe("grp111@g.us");
+  });
+
+  test("throws disambiguation when contact and group both match", async () => {
+    const contacts = [
+      {
+        pushname: "Team",
+        name: null,
+        number: "1",
+        id: { _serialized: "1@c.us" },
+      },
+    ];
+    const chats = [
+      {
+        isGroup: true,
+        name: "Team",
+        id: { _serialized: "99@g.us" },
+      },
+    ];
+    const client = mockWaClient({ contacts, chats });
+    await expect(resolveContact(client, "Team")).rejects.toThrow(
+      /Multiple matches/,
+    );
+  });
+
+  test("no match when group name does not match", async () => {
+    const chats = [
+      {
+        isGroup: true,
+        name: "Other Group",
+        id: { _serialized: "x@g.us" },
+      },
+    ];
+    const client = mockWaClient({ contacts: [], chats });
+    await expect(resolveContact(client, "Missing")).rejects.toThrow(/No match/);
+  });
+});
+
+describe("resolveContactInteractive (groups)", () => {
+  test("returns group JID when prompt selects group option", async () => {
+    const contacts = [
+      {
+        pushname: "Alice",
+        name: null,
+        number: "1",
+        id: { _serialized: "1@c.us" },
+      },
+    ];
+    const chats = [
+      {
+        isGroup: true,
+        name: "Work Team",
+        id: { _serialized: "work@g.us" },
+      },
+    ];
+    const client = mockWaClient({ contacts, chats });
+    const jid = await resolveContactInteractive(client, "Work", async (options) => {
+      const groupOpt = options.find((o) => o.jid === "work@g.us");
+      expect(groupOpt).toBeDefined();
+      return groupOpt.index;
+    });
+    expect(jid).toBe("work@g.us");
+  });
+});
+
 describe('Input Sanitizer', () => {
   // Inline the sanitizer logic to test independently
   function sanitize(input) {
@@ -30,6 +137,23 @@ describe('Input Sanitizer', () => {
   test('returns empty string for non-string', () => {
     expect(sanitize(null)).toBe('');
     expect(sanitize(42)).toBe('');
+  });
+});
+
+describe("isMessageTooOldToDeleteError", () => {
+  test("detects common too-old / time-window phrasing", () => {
+    expect(isMessageTooOldToDeleteError(new Error("Message is too old to delete"))).toBe(
+      true,
+    );
+    expect(isMessageTooOldToDeleteError(new Error("older than 60 hours"))).toBe(true);
+    expect(
+      isMessageTooOldToDeleteError(new Error("Cannot revoke after 1 hour")),
+    ).toBe(true);
+  });
+
+  test("returns false for unrelated errors", () => {
+    expect(isMessageTooOldToDeleteError(new Error("Network error"))).toBe(false);
+    expect(isMessageTooOldToDeleteError(null)).toBe(false);
   });
 });
 

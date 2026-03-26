@@ -5,26 +5,39 @@
 
 import chalk from 'chalk';
 import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import { getLogFilePath, ensureLogDir } from './paths.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const LOG_DIR  = path.join(__dirname, '../../logs');
-const LOG_FILE = path.join(LOG_DIR, 'wa-cli.log');
 const MAX_LOG_BYTES = 5 * 1024 * 1024;
 
-if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+let _logStream = null;
+let _logFileBound = null;
 
-function _rotateIfNeeded() {
+function _rotateIfNeeded(logFile) {
   try {
-    const stat = fs.statSync(LOG_FILE);
+    const stat = fs.statSync(logFile);
     if (stat.size > MAX_LOG_BYTES) {
-      fs.renameSync(LOG_FILE, LOG_FILE.replace('.log', `.${Date.now()}.bak.log`));
+      fs.renameSync(logFile, logFile.replace(/\.log$/, `.${Date.now()}.bak.log`));
     }
   } catch (_) {}
 }
-_rotateIfNeeded();
-const logStream = fs.createWriteStream(LOG_FILE, { flags: 'a' });
+
+function _getLogStream() {
+  const logFile = getLogFilePath();
+  if (_logStream && _logFileBound === logFile) return _logStream;
+
+  if (_logStream) {
+    try {
+      _logStream.end();
+    } catch (_) {}
+    _logStream = null;
+  }
+
+  ensureLogDir();
+  _rotateIfNeeded(logFile);
+  _logStream = fs.createWriteStream(logFile, { flags: 'a' });
+  _logFileBound = logFile;
+  return _logStream;
+}
 
 const REDACT_PATTERNS = [
   /sessionToken[=:]\s*\S+/gi,
@@ -38,23 +51,68 @@ function _redact(msg) {
   return s;
 }
 
-function _ts() { return new Date().toISOString(); }
+function _ts() {
+  return new Date().toISOString();
+}
+
 function _write(level, msg) {
-  logStream.write(`[${_ts()}] [${level.padEnd(5)}] ${_redact(msg)}\n`);
+  const pad = Math.max(5, String(level).length);
+  _getLogStream().write(`[${_ts()}] [${String(level).padEnd(pad)}] ${_redact(msg)}\n`);
 }
 
 let _silent = false;
 let _debugMode = Boolean(process.env.WA_DEBUG);
+let _verboseMode = Boolean(process.env.WA_VERBOSE);
 
-export function setSilent(val) { _silent = val; }
-export function setDebug(val)  { _debugMode = val; }
-export function isDebug()      { return _debugMode; }
+function _jsonCliOutput() {
+  return process.env.WA_CLI_JSON === '1';
+}
+
+export function setSilent(val) {
+  _silent = val;
+}
+export function setDebug(val) {
+  _debugMode = val;
+}
+export function setVerbose(val) {
+  _verboseMode = val;
+}
+export function isDebug() {
+  return _debugMode;
+}
+export function isVerbose() {
+  return _verboseMode;
+}
 
 export const logger = {
-  info(msg)    { _write('INFO',  msg); if (!_silent) console.log(chalk.cyan(`  ℹ  ${msg}`)); },
-  warn(msg)    { _write('WARN',  msg); if (!_silent) console.log(chalk.yellow(`  ⚠  ${msg}`)); },
-  error(msg)   { _write('ERROR', msg); if (!_silent) console.error(chalk.red(`  ✖  ${msg}`)); },
-  success(msg) { _write('OK',    msg); if (!_silent) console.log(chalk.green(`  ✔  ${msg}`)); },
-  debug(msg)   { _write('DEBUG', msg); if (_debugMode && !_silent) console.log(chalk.gray(`  ⬡  ${msg}`)); },
-  print(msg)   { console.log(msg); },
+  info(msg) {
+    _write('INFO', msg);
+    if (!_silent) console.log(chalk.cyan(`  ℹ  ${msg}`));
+  },
+  warn(msg) {
+    _write('WARN', msg);
+    if (!_silent) console.log(chalk.yellow(`  ⚠  ${msg}`));
+  },
+  error(msg) {
+    _write('ERROR', msg);
+    if (!_silent) console.error(chalk.red(`  ✖  ${msg}`));
+  },
+  success(msg) {
+    _write('OK', msg);
+    if (!_silent) console.log(chalk.green(`  ✔  ${msg}`));
+  },
+  debug(msg) {
+    _write('DEBUG', msg);
+    if (_debugMode && !_silent) console.log(chalk.gray(`  ⬡  ${msg}`));
+  },
+  /** Between debug and info: file always; console when verbose or debug. */
+  verbose(msg) {
+    _write('VERBOSE', msg);
+    if ((_verboseMode || _debugMode) && !_silent) {
+      console.log(chalk.magenta(`  ◆  ${msg}`));
+    }
+  },
+  print(msg) {
+    console.log(msg);
+  },
 };

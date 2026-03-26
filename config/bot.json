@@ -28,6 +28,14 @@
       "regex": "^(hey|hello|hi|hola|sup|howdy)\\b",
       "reply": "Hey {name}! 👋 How can I help you today?",
       "stopOnMatch": true
+    },
+    {
+      "name": "Cooldown example (same chat at most once per 60s)",
+      "enabled": false,
+      "keyword": "status",
+      "cooldown": 60,
+      "reply": "Status check received, {name}.",
+      "stopOnMatch": true
     }
   ],
   "plugins": []

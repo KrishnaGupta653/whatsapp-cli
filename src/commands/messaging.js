@@ -9,10 +9,37 @@ import fs from "fs";
 import dayjs from "dayjs";
 import { getOrCreateClient, resolveContact, safeSend } from "../core/client.js";
 import { logger } from "../core/logger.js";
-import { renderMediaCard, getTypeMeta } from "../media/renderer.js";
-import { pad, termWidth } from "../core/terminal.js";
-import pkg from "whatsapp-web.js";
-const { MessageMedia } = pkg;
+import { renderMediaCard as _renderMediaCard, getTypeMeta } from "../media/renderer.js";
+import { pad, termWidth, confirmYesNo } from "../core/terminal.js";
+import { lookup } from "mime-types";
+
+/** Build Baileys-compatible media payload (base64 + mimetype) from a local file. */
+async function createMediaFromFile(filePath) {
+  try {
+    await fs.promises.access(filePath, fs.constants.R_OK);
+    const stats = await fs.promises.stat(filePath);
+    if (stats.size > 100 * 1024 * 1024) {
+      throw new Error(
+        `File too large: ${(stats.size / 1024 / 1024).toFixed(1)}MB (max 100MB)`,
+      );
+    }
+    const buf = await fs.promises.readFile(filePath);
+    const mime =
+      lookup(path.extname(filePath)) || "application/octet-stream";
+    return {
+      mimetype: mime,
+      data: buf.toString("base64"),
+      filename: path.basename(filePath),
+    };
+  } catch (err) {
+    if (err.code === "ENOENT") {
+      throw new Error(`File not found: ${filePath}`);
+    } else if (err.code === "EACCES") {
+      throw new Error(`Permission denied: ${filePath}`);
+    }
+    throw err;
+  }
+}
 
 // ─── Input sanitizer ───────────────────────────────────────────────────────────
 function sanitize(input) {
@@ -52,6 +79,115 @@ function fmtLine(msg, contactName) {
   return `  ${time}  ${who}  ${ack}${body}`;
 }
 
+/** User-facing copy when WhatsApp rejects revoke (e.g. >~60h). */
+export const MSG_DELETE_TOO_OLD =
+  "✗ Message too old to delete (WhatsApp limit: ~60 hours)";
+
+export function isMessageTooOldToDeleteError(err) {
+  const s = String(err?.message ?? err ?? "").toLowerCase();
+  if (!s) return false;
+  if (s.includes("too old")) return true;
+  if (s.includes("older than")) return true;
+  if (
+    (s.includes("delete") || s.includes("revoke")) &&
+    (s.includes("hour") || s.includes("minute"))
+  )
+    return true;
+  if (s.includes("can't be deleted") || s.includes("cannot be deleted"))
+    return true;
+  if (s.includes("outdated") && s.includes("message")) return true;
+  return false;
+}
+
+function previewFromWaMessage(msg) {
+  if (!msg) return "(unknown)";
+  if (msg.type === "revoked") return "Message deleted";
+  if (msg.hasMedia || (msg.type && msg.type !== "chat")) {
+    const meta = getTypeMeta(msg.type);
+    const cap = msg._data?.caption || msg.body;
+    return (cap || meta.label || "").slice(0, 70) || `<${msg.type}>`;
+  }
+  return (msg.body || "(empty)").slice(0, 80);
+}
+
+function _emitJson(value) {
+  process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+const _ACK_READ_JSON = ["pending", "sent", "delivered", "read", "played"];
+
+function _chatToListJson(chat) {
+  const lm = chat.lastMessage;
+  return {
+    name: chat.name || "",
+    jid: chat.id?._serialized || "",
+    unread: Number(chat.unreadCount) || 0,
+    lastMessage: lm ? previewFromWaMessage(lm) : "",
+    timestamp: lm?.timestamp ? lm.timestamp * 1000 : 0,
+  };
+}
+
+/**
+ * REPL: delete <contact> <message-id> — confirms, then delete for everyone.
+ */
+export async function deleteMessageCommand(client, rl, contactQuery, messageId) {
+  let chatId;
+  try {
+    chatId = await resolveContact(client, contactQuery);
+  } catch (err) {
+    logger.error(`Cannot resolve contact: ${err.message}`);
+    return;
+  }
+
+  let msg;
+  try {
+    msg = await client.getMessageById(messageId);
+  } catch (err) {
+    logger.error(`Cannot load message: ${err.message}`);
+    return;
+  }
+  if (!msg) {
+    logger.error("Message not found.");
+    return;
+  }
+
+  let msgChatId;
+  try {
+    const ch = await msg.getChat();
+    msgChatId = ch.id._serialized;
+  } catch (err) {
+    logger.error(`Cannot resolve message chat: ${err.message}`);
+    return;
+  }
+  if (msgChatId !== chatId) {
+    logger.error(
+      "That message id does not belong to the selected contact or chat.",
+    );
+    return;
+  }
+
+  const preview = previewFromWaMessage(msg);
+  const ok = await confirmYesNo(
+    rl,
+    `Delete message ${JSON.stringify(preview)}? (y/N) `,
+  );
+  if (!ok) {
+    logger.info("Cancelled.");
+    return;
+  }
+
+  try {
+    await client.deleteMessage(messageId, true);
+    logger.success("Message deleted for everyone.");
+  } catch (err) {
+    if (isMessageTooOldToDeleteError(err)) {
+      console.error(chalk.red(MSG_DELETE_TOO_OLD));
+    } else {
+      logger.error(`Delete failed: ${err.message}`);
+    }
+  }
+}
+
 // ─── List Chats ────────────────────────────────────────────────────────────────
 export async function listChats(opts = {}) {
   const client = await getOrCreateClient();
@@ -60,6 +196,11 @@ export async function listChats(opts = {}) {
   let chats = await client.getChats();
   if (opts.unread) chats = chats.filter((c) => c.unreadCount > 0);
   chats = chats.slice(0, limit);
+
+  if (opts.json) {
+    _emitJson(chats.map(_chatToListJson));
+    return;
+  }
 
   if (!chats.length) {
     logger.info(opts.unread ? "No unread chats." : "No chats found.");
@@ -126,6 +267,13 @@ export async function sendMessage(contactQuery, message, opts = {}) {
     return;
   }
 
+  if (opts.dryRun) {
+    logger.info(
+      `[dry-run] Would send to ${contactQuery} (${chatId}): ${safe.slice(0, 200)}${safe.length > 200 ? "…" : ""}`,
+    );
+    return;
+  }
+
   try {
     await safeSend(chatId, safe);
     if (!opts.quiet) logger.success(`Sent to ${contactQuery}`);
@@ -152,9 +300,10 @@ export async function sendMedia(contactQuery, filePath, caption, opts = {}) {
   }
 
   try {
-    const media = MessageMedia.fromFilePath(path.resolve(filePath));
-    const sendOpts = caption ? { caption: sanitize(caption) } : {};
-    await safeSend(chatId, media, sendOpts);
+    // Use async file operations to avoid blocking the event loop
+    const media = await createMediaFromFile(path.resolve(filePath));
+    if (caption) media.caption = sanitize(caption);
+    await safeSend(chatId, media, {});
     if (!opts.quiet)
       logger.success(
         `Media sent to ${contactQuery}: ${path.basename(filePath)}`,
@@ -165,6 +314,7 @@ export async function sendMedia(contactQuery, filePath, caption, opts = {}) {
 }
 
 // ─── Read Messages ─────────────────────────────────────────────────────────────
+/** Resolves `contactQuery` via resolveContact (phone, JID, contact name, or group chat name). */
 export async function readMessages(contactQuery, opts = {}) {
   const client = await getOrCreateClient();
   const limit = Math.min(parseInt(opts.limit) || 30, 200);
@@ -191,6 +341,28 @@ export async function readMessages(contactQuery, opts = {}) {
   }
 
   const messages = await chat.fetchMessages({ limit });
+
+  if (!opts.noRead) {
+    try {
+      await chat.sendSeen();
+    } catch (err) {
+      logger.debug(`sendSeen failed: ${err.message}`);
+    }
+  }
+
+  if (opts.json) {
+    const rows = messages.map((msg) => ({
+      id: msg.id._serialized,
+      body: msg.body || "",
+      fromMe: !!msg.fromMe,
+      timestamp: msg.timestamp * 1000,
+      type: msg.type || "chat",
+      ackStatus: _ACK_READ_JSON[msg.ack] || "pending",
+    }));
+    _emitJson(rows);
+    return;
+  }
+
   if (!messages.length) {
     logger.info("No messages in this chat.");
     return;
@@ -218,12 +390,14 @@ export async function readMessages(contactQuery, opts = {}) {
         : null,
     };
 
-    if (msg.hasMedia && opts.showMedia !== false) {
-      console.log(fmtLine(enriched, contactName));
-    } else {
-      console.log(fmtLine(enriched, contactName));
-    }
+    console.log(fmtLine(enriched, contactName));
+    console.log(chalk.dim(`               id: ${msg.id._serialized}`));
   }
 
-  console.log(chalk.gray("  " + "─".repeat(w - 4)) + "\n");
+  console.log(chalk.gray("  " + "─".repeat(w - 4)));
+  console.log(
+    chalk.dim(
+      "  delete <contact> <message-id>  — revoke for everyone (your messages, ~60h limit)\n",
+    ),
+  );
 }

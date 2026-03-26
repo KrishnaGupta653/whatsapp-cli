@@ -7,7 +7,7 @@
  *  • Message ACK status (sent/delivered/read)
  *  • Typing indicator simulation
  *  • Quoted message display
- *  • /download, /search, /schedule, /media, /info, /clear, /history
+ *  • /download, /search, /schedule, /media, /info, /clear, /history, /older, /reply
  *  • Auto-save to local store
  *  • Cross-platform (Windows/macOS/Linux)
  * ═══════════════════════════════════════════════════════════════
@@ -18,16 +18,16 @@ import chalk from "chalk";
 import dayjs from "dayjs";
 import path from "path";
 import { fileURLToPath } from "url";
-import { getOrCreateClient, resolveContact, safeSend } from "../core/client.js";
+import { getOrCreateClient, resolveContact, safeSend, destroyClient } from "../core/client.js";
 import { bus, EV } from "../core/events.js";
 import { logger, setSilent } from "../core/logger.js";
-import { MessageStore } from "../storage/messages.js";
+import { createMessageStore } from "../storage/messages.js";
 import {
   renderMediaCard,
   downloadMedia,
   tryRenderImagePixelArt,
 } from "../media/renderer.js";
-import { scheduleMessage } from "../automation/scheduler.js";
+import { scheduleMessage, startScheduler, stopScheduler } from "../automation/scheduler.js";
 import {
   clearLine,
   cursorUp,
@@ -35,9 +35,19 @@ import {
   clearScreen,
   termWidth,
   getTerminalWarning,
+  confirmYesNo,
 } from "../core/terminal.js";
+import {
+  isMessageTooOldToDeleteError,
+  MSG_DELETE_TOO_OLD,
+} from "../commands/messaging.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function sanitizeLiveText(input) {
+  if (typeof input !== "string") return "";
+  return input.slice(0, 4096).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "");
+}
 
 // ─── Theme ────────────────────────────────────────────────────────────────────
 const T = {
@@ -72,8 +82,23 @@ function hr(label = "", w = termWidth()) {
   );
 }
 
+// ─── Quote preview (one line, for send confirmation) ─────────────────────────
+function buildQuotePreview(m) {
+  if (m.type === "revoked") return "🚫 Message deleted";
+  if (
+    m.hasMedia ||
+    (m.type && m.type !== "chat" && m.type !== "revoked")
+  ) {
+    const cap = m.mediaInfo?.caption || m.body;
+    return (cap || "").slice(0, 70) || `<${m.type}>`;
+  }
+  return (m.body || "").slice(0, 100) || "(empty)";
+}
+
 // ─── Message formatter ────────────────────────────────────────────────────────
-function formatMsg(msg, contactName) {
+function formatMsg(msg, contactName, sessionIndex = null) {
+  const idxTag =
+    sessionIndex != null ? chalk.dim(`[${sessionIndex}] `) : "";
   const time = T.time(dayjs(msg.timestamp).format("HH:mm"));
   const ack = msg.fromMe ? " " + (T.ack[msg.ackStatus] || T.ack.pending) : "";
 
@@ -90,20 +115,103 @@ function formatMsg(msg, contactName) {
     (msg.type && msg.type !== "chat" && msg.type !== "revoked")
   ) {
     const who = msg.fromMe ? T.you("[You]") : T.them(`[${contactName}]`);
-    return `  ${time}  ${who}${ack}${quotedLine}` + "\n" + renderMediaCard(msg);
+    return `  ${idxTag}${time}  ${who}${ack}${quotedLine}` + "\n" + renderMediaCard(msg);
   }
 
   // Revoked
   if (msg.type === "revoked") {
     const who = msg.fromMe ? T.you("[You]") : T.them(`[${contactName}]`);
-    return `  ${time}  ${who}  ${chalk.dim("🚫 Message deleted")}`;
+    return `  ${idxTag}${time}  ${who}  ${chalk.dim("🚫 Message deleted")}`;
   }
 
   const body = msg.body || "";
   if (msg.fromMe) {
-    return `  ${time}  ${T.you("[You]")}${ack}  ${body}${quotedLine}`;
+    return `  ${idxTag}${time}  ${T.you("[You]")}${ack}  ${body}${quotedLine}`;
   }
-  return `  ${time}  ${T.them(`[${contactName}]`)}  ${body}${quotedLine}`;
+  return `  ${idxTag}${time}  ${T.them(`[${contactName}]`)}  ${body}${quotedLine}`;
+}
+
+/** Normalize a whatsapp-web.js Message for live chat + store */
+function mapWwebMessageToLive(m, contactName, chatId) {
+  return {
+    id: m.id._serialized,
+    body: m.body,
+    fromMe: m.fromMe,
+    timestamp: m.timestamp * 1000,
+    senderName: m.fromMe ? "You" : contactName,
+    type: m.type,
+    hasMedia: m.hasMedia,
+    ackStatus:
+      ["pending", "sent", "delivered", "read", "played"][m.ack] || "pending",
+    mediaInfo: m.hasMedia
+      ? { mimetype: m.type, caption: m._data?.caption }
+      : null,
+    quotedMsg: m._data?.quotedMsg
+      ? { body: m._data.quotedMsg.body, type: m._data.quotedMsg.type }
+      : null,
+    chatId,
+  };
+}
+
+/**
+ * Load up to `pageSize` messages older than `cursorSerializedId`.
+ * Uses chat.fetchMessages({ limit, before }) with a Message for `before` when
+ * resolvable. whatsapp-web.js may ignore `before`; we widen `limit` and take
+ * messages that appear before the cursor in the batch (oldest → newest).
+ */
+async function fetchOlderMessagesPage(
+  chat,
+  client,
+  cursorSerializedId,
+  pageSize,
+  contactName,
+  chatId,
+) {
+  const maxLimit = 3000;
+  let fetchLimit = Math.min(Math.max(pageSize + 50, 100), maxLimit);
+
+  let beforeMsg = null;
+  try {
+    beforeMsg = await client.getMessageById(cursorSerializedId);
+  } catch (_) {}
+
+  while (fetchLimit <= maxLimit) {
+    const batch = await chat.fetchMessages({
+      limit: fetchLimit,
+      ...(beforeMsg ? { before: beforeMsg } : {}),
+    });
+
+    if (!batch.length) {
+      return { mapped: [], newOldestId: null, exhausted: true };
+    }
+
+    const idx = batch.findIndex((m) => m.id._serialized === cursorSerializedId);
+    if (idx < 0) {
+      fetchLimit = Math.min(fetchLimit + Math.max(pageSize, 50), maxLimit);
+      continue;
+    }
+
+    const olderPool = batch.slice(0, idx);
+    if (olderPool.length === 0) {
+      if (batch.length < fetchLimit) {
+        return { mapped: [], newOldestId: null, exhausted: true };
+      }
+      fetchLimit = Math.min(fetchLimit + Math.max(pageSize, 50), maxLimit);
+      continue;
+    }
+
+    const picked = olderPool.slice(-pageSize);
+    const mapped = picked.map((wm) =>
+      mapWwebMessageToLive(wm, contactName, chatId),
+    );
+    return {
+      mapped,
+      newOldestId: mapped[0].id,
+      exhausted: picked.length < pageSize,
+    };
+  }
+
+  return { mapped: [], newOldestId: null, exhausted: true };
 }
 
 // ─── Print-guard mutex — prevents interleaved output ──────────────────────────
@@ -144,11 +252,12 @@ export async function startLiveChat(contactQuery, opts = {}) {
   process.stdout.write(chalk.cyan("Connecting…"));
   try {
     client = await getOrCreateClient();
+    startScheduler();
     process.stdout.write(chalk.green(" ready\n"));
   } catch (err) {
     setSilent(false);
     logger.error(`Connect failed: ${err.message}`);
-    process.exit(1);
+    throw new Error(`Live chat connection failed: ${err.message}`);
   }
 
   // Resolve contact
@@ -163,37 +272,108 @@ export async function startLiveChat(contactQuery, opts = {}) {
   } catch (err) {
     setSilent(false);
     logger.error(`Cannot resolve contact: ${err.message}`);
-    process.exit(1);
+    throw new Error(`Cannot resolve contact: ${err.message}`);
   }
 
   // Local store
-  const store = new MessageStore();
+  const store = await createMessageStore();
+
+  // Session-scoped message indices (for /reply); reset on /clear
+  let sessionNextIndex = 1;
+  const sessionByIndex = new Map();
+
+  function resetSessionIndices() {
+    sessionNextIndex = 1;
+    sessionByIndex.clear();
+  }
+
+  function registerSessionMsg(m) {
+    const idx = sessionNextIndex++;
+    sessionByIndex.set(idx, {
+      id: m.id,
+      preview: buildQuotePreview(m),
+    });
+    return idx;
+  }
+
+  /** Shift existing /reply indices up so prepended history can use 1..delta */
+  function shiftSessionIndices(delta) {
+    if (delta <= 0) return;
+    const entries = [...sessionByIndex.entries()].sort((a, b) => b[0] - a[0]);
+    for (const [idx, v] of entries) {
+      sessionByIndex.delete(idx);
+      sessionByIndex.set(idx + delta, v);
+    }
+    sessionNextIndex += delta;
+  }
+
+  async function sendQuotedReply(index, text) {
+    const entry = sessionByIndex.get(index);
+    if (!entry) {
+      console.log(T.error(`  ✗ No message at index [${index}]`));
+      return;
+    }
+    const safe = sanitizeLiveText(text);
+    if (!safe.trim()) {
+      console.log(T.error("  ✗ Empty message."));
+      return;
+    }
+    if (!entry.id || String(entry.id).startsWith("local-")) {
+      console.log(
+        T.error(
+          `  ✗ Cannot quote message at index [${index}] (no server id yet).`,
+        ),
+      );
+      return;
+    }
+    console.log(chalk.dim(`  Quoting [${index}]: ${entry.preview}`));
+    process.stdout.write(T.sending + "\n");
+    try {
+      const sent = await safeSend(chatId, safe, { quotedMessageId: entry.id });
+      cursorUp(1);
+      const sentMsg = {
+        id: sent?.id?._serialized || `local-${Date.now()}`,
+        body: safe,
+        fromMe: true,
+        timestamp: Date.now(),
+        type: "chat",
+        hasMedia: false,
+        ackStatus: "sent",
+        chatId,
+        senderName: "You",
+        quotedMsg: {
+          body: entry.preview.slice(0, 120),
+          type: "chat",
+        },
+      };
+      const newIdx = registerSessionMsg(sentMsg);
+      console.log(formatMsg(sentMsg, contactName, newIdx));
+      store.save(sentMsg);
+      if (sent?.id?._serialized) _pendingAcks.set(sent.id._serialized, sentMsg);
+    } catch (err) {
+      cursorUp(1);
+      console.log(T.error(`  ✗ Send failed: ${err.message}`));
+    }
+  }
 
   // Load history from WhatsApp
   let history = [];
+  let chat = null;
   try {
-    const chat = await client.getChatById(chatId);
+    chat = await client.getChatById(chatId);
     const msgs = await chat.fetchMessages({ limit: opts.historyLimit || 30 });
-    history = msgs.map((m) => ({
-      id: m.id._serialized,
-      body: m.body,
-      fromMe: m.fromMe,
-      timestamp: m.timestamp * 1000,
-      senderName: m.fromMe ? "You" : contactName,
-      type: m.type,
-      hasMedia: m.hasMedia,
-      ackStatus:
-        ["pending", "sent", "delivered", "read", "played"][m.ack] || "pending",
-      mediaInfo: m.hasMedia
-        ? { mimetype: m.type, caption: m._data?.caption }
-        : null,
-      quotedMsg: m._data?.quotedMsg
-        ? { body: m._data.quotedMsg.body, type: m._data.quotedMsg.type }
-        : null,
-    }));
+    history = msgs.map((m) => mapWwebMessageToLive(m, contactName, chatId));
     // Persist to local store
     for (const m of history) store.save({ ...m, chatId });
   } catch (_) {}
+
+  async function markSeenIfAllowed() {
+    if (opts.noRead) return;
+    try {
+      const c = chat ?? (await client.getChatById(chatId));
+      await c.sendSeen();
+    } catch (_) {}
+  }
 
   // ─── Draw initial UI ────────────────────────────────────────────────────────
   clearScreen();
@@ -206,7 +386,10 @@ export async function startLiveChat(contactQuery, opts = {}) {
   console.log();
 
   if (history.length) {
-    for (const m of history) console.log(formatMsg(m, contactName));
+    for (const m of history) {
+      const idx = registerSessionMsg(m);
+      console.log(formatMsg(m, contactName, idx));
+    }
     console.log();
     console.log(hr("↑ older messages"));
     console.log();
@@ -214,6 +397,11 @@ export async function startLiveChat(contactQuery, opts = {}) {
     console.log(T.sys("  No history — say hello!"));
     console.log();
   }
+
+  /** Oldest message id from loaded WhatsApp history (for /older cursor) */
+  let oldestHistoryCursorId = history.length ? history[0].id : null;
+
+  await markSeenIfAllowed();
 
   // ─── Readline setup ─────────────────────────────────────────────────────────
   const rl = readline.createInterface({
@@ -239,28 +427,35 @@ export async function startLiveChat(contactQuery, opts = {}) {
     if (msg.chatId !== chatId) return;
     if (msg.hasMedia) _lastMediaMsg = msg;
 
-    const line = formatMsg(msg, contactName);
     const current = rl.line || "";
 
-    _enqueuePrint(() => {
+    _enqueuePrint(async () => {
+      const idx = registerSessionMsg(msg);
+      const line = formatMsg(msg, contactName, idx);
       printAbovePrompt(line, PROMPT, current);
       store.save(msg);
+      if (!msg.fromMe) await markSeenIfAllowed();
     });
   };
 
-  // ACK update handler — rescan last lines for status refresh
+  // ACK update handler — show inline status updates
   const ackHandler = ({ id, ack }) => {
     if (_pendingAcks.has(id)) {
-      // In a full TUI we'd redraw the specific line; here we show a subtle status
-      const labels = [
-        "error",
-        "pending",
-        "sent",
-        "delivered",
-        "read",
-        "played",
-      ];
-      logger.debug(`ACK update: ${id.slice(-8)} → ${labels[ack] || ack}`);
+      const sentMsg = _pendingAcks.get(id);
+      const labels = ["error", "pending", "sent", "delivered", "read", "played"];
+      const ackLabel = labels[ack] || "unknown";
+      
+      // Update the stored message ACK status
+      sentMsg.ackStatus = ackLabel;
+      
+      // Show a subtle inline status update
+      const ackSymbol = T.ack[ackLabel] || "·";
+      const time = chalk.gray(dayjs().format("HH:mm:ss"));
+      const statusLine = `  ${time}  ${chalk.dim(`Message ${ackSymbol} ${ackLabel}`)}`;
+      
+      printAbovePrompt(statusLine);
+      
+      logger.debug(`ACK update: ${id.slice(-8)} → ${ackLabel}`);
     }
   };
 
@@ -283,7 +478,32 @@ export async function startLiveChat(contactQuery, opts = {}) {
         contactName,
         store,
         lastMediaMsg: () => _lastMediaMsg,
+        sendQuotedReply,
+        resetSessionIndices,
+        sessionByIndex,
+        shiftSessionIndices,
+        getChat: async () => chat ?? (await client.getChatById(chatId)),
+        getOldestCursor: () => oldestHistoryCursorId,
+        setOldestCursor: (id) => {
+          oldestHistoryCursorId = id;
+        },
+        promptStr: PROMPT,
+        formatMsg,
       });
+      redraw();
+      return;
+    }
+
+    const replyShort = text.match(/^>(\d+)\s+(.+)$/);
+    if (replyShort) {
+      const qIdx = parseInt(replyShort[1], 10);
+      await sendQuotedReply(qIdx, replyShort[2].trim());
+      redraw();
+      return;
+    }
+
+    const safeOut = sanitizeLiveText(text);
+    if (!safeOut.trim()) {
       redraw();
       return;
     }
@@ -292,11 +512,11 @@ export async function startLiveChat(contactQuery, opts = {}) {
     process.stdout.write(T.sending + "\n");
 
     try {
-      const sent = await safeSend(chatId, text);
+      const sent = await safeSend(chatId, safeOut);
       cursorUp(1);
       const sentMsg = {
         id: sent?.id?._serialized || `local-${Date.now()}`,
-        body: text,
+        body: safeOut,
         fromMe: true,
         timestamp: Date.now(),
         type: "chat",
@@ -305,7 +525,8 @@ export async function startLiveChat(contactQuery, opts = {}) {
         chatId,
         senderName: "You",
       };
-      console.log(formatMsg(sentMsg, contactName));
+      const outIdx = registerSessionMsg(sentMsg);
+      console.log(formatMsg(sentMsg, contactName, outIdx));
       store.save(sentMsg);
       if (sent?.id?._serialized) _pendingAcks.set(sent.id._serialized, sentMsg);
     } catch (err) {
@@ -328,13 +549,46 @@ export async function startLiveChat(contactQuery, opts = {}) {
   }
 
   rl.on("SIGINT", exit);
-  await new Promise((resolve) => rl.once("close", resolve));
+  
+  // Graceful shutdown on SIGTERM
+  process.on("SIGTERM", async () => {
+    console.log(chalk.dim("\n  Received SIGTERM, shutting down gracefully..."));
+    try {
+      await destroyClient();
+    } catch (err) {
+      logger.debug(`Error during client cleanup: ${err.message}`);
+    }
+    exit();
+  });
+
+  await new Promise((resolve) => {
+    rl.once("close", () => {
+      stopScheduler();
+      resolve();
+    });
+  });
 }
 
 // ─── Slash commands ──────────────────────────────────────────────────────────
 async function _handleCmd(
   text,
-  { rl, client, chatId, contactName, store, lastMediaMsg },
+  {
+    rl,
+    client,
+    chatId,
+    contactName,
+    store,
+    lastMediaMsg,
+    sendQuotedReply,
+    resetSessionIndices,
+    sessionByIndex,
+    shiftSessionIndices,
+    getChat,
+    getOldestCursor,
+    setOldestCursor,
+    promptStr,
+    formatMsg,
+  },
 ) {
   const parts = text.split(/\s+/);
   const cmd = parts[0].toLowerCase();
@@ -346,7 +600,10 @@ async function _handleCmd(
         chalk.dim(`
   ─── Live Chat Commands ───
   /help                Show this help
-  /clear               Clear screen
+  /clear               Clear screen (resets message indices)
+  /older [n]           Load n older messages above history (default 20)
+  /reply <index> <text>  Quoted reply to message [index] in this session
+  /delete <index>      Delete message [index] for everyone (confirm)
   /history [n]         Reload last n messages (default 30)
   /search <query>      Search messages in this chat
   /info                Contact info
@@ -356,14 +613,154 @@ async function _handleCmd(
   /status              Connection status
   /mute                Silence incoming notifications
   /exit                Leave chat
+
+  Tip: >3 hello  — same as /reply 3 hello
 `),
       );
       break;
 
     case "/clear":
+      resetSessionIndices();
       clearScreen();
       console.log(chalk.gray(hr(`Chat with ${contactName}`)) + "\n");
       break;
+
+    case "/older": {
+      let pageSize = 20;
+      if (args[0] !== undefined) {
+        const p = parseInt(args[0], 10);
+        if (!Number.isFinite(p) || p < 1) {
+          console.log(
+            T.error("  Usage: /older [n] — n is a positive integer (max 200)."),
+          );
+          break;
+        }
+        pageSize = Math.min(p, 200);
+      }
+      const cursor = getOldestCursor();
+      if (!cursor || String(cursor).startsWith("local-")) {
+        printAbovePrompt(
+          chalk.green("  ✓ All messages loaded"),
+          promptStr,
+          rl.line || "",
+        );
+        break;
+      }
+      try {
+        const c = await getChat();
+        const { mapped, newOldestId, exhausted } = await fetchOlderMessagesPage(
+          c,
+          client,
+          cursor,
+          pageSize,
+          contactName,
+          chatId,
+        );
+        if (!mapped.length) {
+          printAbovePrompt(
+            chalk.green("  ✓ All messages loaded"),
+            promptStr,
+            rl.line || "",
+          );
+          break;
+        }
+        shiftSessionIndices(mapped.length);
+        const current = rl.line || "";
+        printAbovePrompt(
+          chalk.gray("  ─── older messages ───"),
+          promptStr,
+          current,
+        );
+        for (let j = 0; j < mapped.length; j++) {
+          sessionByIndex.set(j + 1, {
+            id: mapped[j].id,
+            preview: buildQuotePreview(mapped[j]),
+          });
+        }
+        for (let j = 0; j < mapped.length; j++) {
+          printAbovePrompt(
+            formatMsg(mapped[j], contactName, j + 1),
+            promptStr,
+            current,
+          );
+        }
+        for (const m of mapped) store.save(m);
+        setOldestCursor(newOldestId);
+        if (exhausted) {
+          printAbovePrompt(
+            chalk.green("  ✓ All messages loaded"),
+            promptStr,
+            rl.line || "",
+          );
+        }
+      } catch (err) {
+        console.log(T.error(`  ✗ /older failed: ${err.message}`));
+      }
+      break;
+    }
+
+    case "/reply": {
+      if (args.length < 2) {
+        console.log(chalk.dim("  Usage: /reply <index> <text>"));
+        break;
+      }
+      const rIdx = parseInt(args[0], 10);
+      if (!Number.isFinite(rIdx) || rIdx < 1) {
+        console.log(T.error("  Index must be a positive integer."));
+        break;
+      }
+      await sendQuotedReply(rIdx, args.slice(1).join(" "));
+      break;
+    }
+
+    case "/delete": {
+      if (!args[0]) {
+        console.log(chalk.dim("  Usage: /delete <index>"));
+        break;
+      }
+      const dIdx = parseInt(args[0], 10);
+      if (!Number.isFinite(dIdx) || dIdx < 1) {
+        console.log(T.error("  Index must be a positive integer."));
+        break;
+      }
+      const entry = sessionByIndex.get(dIdx);
+      if (!entry) {
+        console.log(T.error(`  ✗ No message at index [${dIdx}]`));
+        break;
+      }
+      const msgId =
+        typeof entry.id === "string"
+          ? entry.id
+          : entry.id?._serialized ?? null;
+      if (!msgId || String(msgId).startsWith("local-")) {
+        console.log(
+          T.error(
+            `  ✗ Cannot delete message at index [${dIdx}] (no server id yet).`,
+          ),
+        );
+        break;
+      }
+      const preview = entry.preview || "(no preview)";
+      const ok = await confirmYesNo(
+        rl,
+        `Delete message ${JSON.stringify(preview)}? (y/N) `,
+      );
+      if (!ok) {
+        console.log(chalk.dim("  Cancelled."));
+        break;
+      }
+      try {
+        await client.deleteMessage(msgId, true);
+        console.log(chalk.green("  ✔ Message deleted for everyone."));
+      } catch (err) {
+        if (isMessageTooOldToDeleteError(err)) {
+          console.log(T.error(`  ${MSG_DELETE_TOO_OLD}`));
+        } else {
+          console.log(T.error(`  ✗ Delete failed: ${err.message}`));
+        }
+      }
+      break;
+    }
 
     case "/history": {
       const limit = parseInt(args[0]) || 30;
@@ -439,8 +836,12 @@ async function _handleCmd(
       }
       console.log(chalk.dim("  Downloading…"));
       try {
-        const dest = await downloadMedia(msg);
-        console.log(chalk.green(`  ✔ Saved: ${dest}`));
+        const { path: dest, cached } = await downloadMedia(msg, client);
+        console.log(
+          chalk.green(
+            `  ✔ Saved: ${dest}${cached ? " (cached)" : ""}`,
+          ),
+        );
 
         // Try pixel-art preview for images
         if (msg.type === "image") {
@@ -476,7 +877,7 @@ async function _handleCmd(
       }
       const msg = args.slice(1).join(" ");
       const sendAt = Date.now() + mins * 60_000;
-      scheduleMessage(chatId, msg, sendAt, msg.slice(0, 40));
+      await scheduleMessage(chatId, msg, sendAt, msg.slice(0, 40));
       console.log(
         chalk.green(`  ✔ Scheduled in ${mins} min: "${msg.slice(0, 50)}"`),
       );

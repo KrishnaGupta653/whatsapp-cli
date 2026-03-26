@@ -6,16 +6,11 @@
 import chalk from 'chalk';
 import readline from 'readline';
 import fs from 'fs';
-import path from 'path';
-import { fileURLToPath } from 'url';
-import { getOrCreateClient, getState, getClient, destroyClient } from '../core/client.js';
+import { getOrCreateClient as _getOrCreateClient, getState, getClient, destroyClient } from '../core/client.js';
 import { logger } from '../core/logger.js';
 import { SessionStore } from '../storage/session.js';
-import { MessageStore } from '../storage/messages.js';
-
-const __dirname   = path.dirname(fileURLToPath(import.meta.url));
-const SESSION_DIR = path.join(__dirname, '../../.wwebjs_auth');
-const LOG_FILE    = path.join(__dirname, '../../logs/wa-cli.log');
+import { createMessageStore } from '../storage/messages.js';
+import { getAuthDir, getLogFilePath, getProfile } from '../core/paths.js';
 
 const STATE_COLOR = {
   READY:        chalk.greenBright,
@@ -25,13 +20,33 @@ const STATE_COLOR = {
   DISCONNECTED: chalk.red,
 };
 
-export async function showStatus() {
+function _emitJson(value) {
+  process.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+export async function showStatus(opts = {}) {
   const state      = getState();
-  const colorFn    = STATE_COLOR[state] || chalk.gray;
   const sessionMeta = SessionStore.load();
-  const store      = new MessageStore();
-  const dbStats    = store.stats();
-  store.close();
+
+  if (opts.json) {
+    const readyAt = sessionMeta.readyAt;
+    const uptimeSec =
+      state === 'READY' && readyAt
+        ? Math.floor((Date.now() - readyAt) / 1000)
+        : 0;
+    _emitJson({
+      state,
+      profile: getProfile(),
+      authenticatedAt: sessionMeta.authenticatedAt ?? sessionMeta.readyAt ?? 0,
+      uptime: uptimeSec,
+    });
+    return;
+  }
+
+  const colorFn    = STATE_COLOR[state] || chalk.gray;
+  const store      = await createMessageStore();
+  const dbStats    = await store.stats();
+  await store.close();
 
   console.log('\n' + chalk.bold('  ─── Connection Status ───\n'));
   console.log(`  State:    ${colorFn.bold(state)}`);
@@ -49,7 +64,7 @@ export async function showStatus() {
     } catch (_) {}
   }
 
-  const sessionExists = fs.existsSync(SESSION_DIR);
+  const sessionExists = fs.existsSync(getAuthDir());
   console.log(`  Session:  ${sessionExists ? chalk.green('Saved ✔') : chalk.red('None — scan QR to authenticate')}`);
 
   if (sessionMeta.readyAt) {
@@ -61,35 +76,54 @@ export async function showStatus() {
   console.log(`  Messages: ${chalk.white(dbStats.total)}`);
   console.log(`  Chats:    ${chalk.white(dbStats.chats)}`);
 
-  const logExists = fs.existsSync(LOG_FILE);
+  const logFile = getLogFilePath();
+  const logExists = fs.existsSync(logFile);
   if (logExists) {
-    const logSize = (fs.statSync(LOG_FILE).size / 1024).toFixed(1);
-    console.log(`\n  Logs:     ${chalk.dim(LOG_FILE)} (${logSize} KB)`);
+    const logSize = (fs.statSync(logFile).size / 1024).toFixed(1);
+    console.log(`\n  Logs:     ${chalk.dim(logFile)} (${logSize} KB)`);
   }
 
   console.log();
 }
 
 export async function logout(opts = {}) {
-  if (!opts.force) {
-    const yes = await _confirm('⚠  Logout will require re-scanning QR. Continue? (y/N) ');
-    if (!yes) { logger.info('Logout cancelled.'); return; }
+  const force = Boolean(opts.force);
+  if (!force) {
+    const yes = await _confirm(
+      'Are you sure you want to log out? This will require re-scanning the QR code. (y/N) ',
+    );
+    if (!yes) {
+      logger.info('Logout cancelled.');
+      return;
+    }
   }
 
   const client = getClient();
   if (client) {
-    try { await client.logout(); logger.success('Logged out from WhatsApp Web.'); }
-    catch (err) { logger.warn(`Logout error (continuing): ${err.message}`); }
+    try {
+      await client.logout();
+    } catch (err) {
+      logger.warn(`Logout error (continuing): ${err.message}`);
+    }
   }
 
-  if (fs.existsSync(SESSION_DIR)) {
-    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
-    logger.success('Session data cleared.');
-  }
-  SessionStore.clear();
   await destroyClient();
-  logger.success('Logout complete. Re-run to scan a new QR code.');
-  process.exit(0);
+
+  const authDir = getAuthDir();
+  if (fs.existsSync(authDir)) {
+    try {
+      await new Promise((resolve, reject) => {
+        fs.rm(authDir, { recursive: true, force: true }, (err) =>
+          err ? reject(err) : resolve(),
+        );
+      });
+    } catch (err) {
+      logger.warn(`Could not remove session data: ${err.message}`);
+    }
+  }
+
+  SessionStore.clear();
+  logger.success("Logged out. Session cleared. Run 'wa' to log in again.");
 }
 
 function _confirm(question) {

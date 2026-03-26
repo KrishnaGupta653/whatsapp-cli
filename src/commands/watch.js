@@ -5,13 +5,15 @@
 
 import chalk from "chalk";
 import dayjs from "dayjs";
-import { getOrCreateClient } from "../core/client.js";
+import { getOrCreateClient, destroyClient } from "../core/client.js";
+import { startScheduler, stopScheduler } from "../automation/scheduler.js";
 import { bus, EV } from "../core/events.js";
 import { logger } from "../core/logger.js";
-import { renderMediaCard, getTypeMeta } from "../media/renderer.js";
+import { renderMediaCard } from "../media/renderer.js";
 
 export async function watchMessages(opts = {}) {
   await getOrCreateClient();
+  startScheduler();
 
   console.log(
     "\n" +
@@ -28,6 +30,9 @@ export async function watchMessages(opts = {}) {
   console.log(chalk.gray("  " + "─".repeat(68)) + "\n");
 
   const handler = (msg) => {
+    logger.verbose(
+      `watch: incoming ${msg.isGroup ? "group" : "dm"} from ${msg.senderName || msg.from} (${msg.id})`,
+    );
     if (!opts.groups && msg.isGroup) return;
     if (
       opts.filter &&
@@ -53,11 +58,18 @@ export async function watchMessages(opts = {}) {
 
   // Clean up properly — use a single disposable listener
   await new Promise((resolve) => {
-    const cleanup = () => {
+    const cleanup = async () => {
+      stopScheduler();
       bus.removeListener(EV.MSG_INCOMING, handler);
+      try {
+        await destroyClient();
+      } catch (err) {
+        console.error(`Error during client cleanup: ${err.message}`);
+      }
       console.log("\n" + chalk.dim("  Watch stopped.\n"));
       resolve();
     };
     process.once("SIGINT", cleanup);
+    process.once("SIGTERM", cleanup);
   });
 }
