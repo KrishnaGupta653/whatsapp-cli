@@ -19,6 +19,7 @@ const STATE_COLOR = {
   RECONNECTING: chalk.yellow,
   DISCONNECTED: chalk.red,
 };
+const LOGOUT_TIMEOUT_MS = 15_000;
 
 function _emitJson(value) {
   process.stdout.write(`${JSON.stringify(value)}\n`);
@@ -98,18 +99,35 @@ export async function logout(opts = {}) {
     }
   }
 
-  const client = getClient();
-  if (client) {
-    try {
-      await client.logout();
-    } catch (err) {
-      logger.warn(`Logout error (continuing): ${err.message}`);
+  const authDir = getAuthDir();
+  const authExists = fs.existsSync(authDir);
+  let logoutConfirmed = false;
+  try {
+    let client = getClient();
+    if ((!client || getState() !== 'READY') && authExists) {
+      client = await _withTimeout(
+        _getOrCreateClient(),
+        LOGOUT_TIMEOUT_MS,
+        'Timed out connecting to WhatsApp for logout',
+      );
     }
+    if (client) {
+      await _withTimeout(
+        client.logout(),
+        LOGOUT_TIMEOUT_MS,
+        'Timed out waiting for WhatsApp logout',
+      );
+      logoutConfirmed = true;
+    }
+  } catch (err) {
+    logger.warn(
+      `Could not confirm logout with WhatsApp: ${err.message}. The linked device may still appear on your phone.`,
+    );
   }
 
   await destroyClient();
 
-  const authDir = getAuthDir();
+  let authRemoved = !authExists;
   if (fs.existsSync(authDir)) {
     try {
       await new Promise((resolve, reject) => {
@@ -117,13 +135,41 @@ export async function logout(opts = {}) {
           err ? reject(err) : resolve(),
         );
       });
+      authRemoved = true;
     } catch (err) {
       logger.warn(`Could not remove session data: ${err.message}`);
     }
+  } else {
+    authRemoved = true;
   }
 
   SessionStore.clear();
-  logger.success("Logged out. Session cleared. Run 'wa' to log in again.");
+  if (!authRemoved) {
+    logger.warn("Local logout was incomplete; saved session files remain.");
+  } else {
+    if (authExists && !logoutConfirmed) {
+      logger.warn(
+        "Saved session files were cleared, but WhatsApp did not confirm unlinking the device.",
+      );
+    }
+    logger.success("Logged out locally. Run 'wa' to log in again.");
+  }
+}
+
+function _withTimeout(promise, timeoutMs, message) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
 }
 
 function _confirm(question) {

@@ -17,7 +17,7 @@ import {
   setBotDryRun,
 } from "../core/client.js";
 import { startScheduler, stopScheduler } from "../automation/scheduler.js";
-import { bus, EV } from "../core/events.js";
+import { bus, EV, registerShutdownHandler } from "../core/events.js";
 import { logger } from "../core/logger.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -492,7 +492,9 @@ export async function startBot(opts = {}) {
   console.log(chalk.dim("  Listening… Press Ctrl+C to stop.\n"));
 
   await new Promise((resolve) => {
+    let disposeShutdown = () => {};
     const shutdown = async () => {
+      disposeShutdown();
       printBotSessionStats();
       stopScheduler();
       setBotDryRun(false);
@@ -506,8 +508,6 @@ export async function startBot(opts = {}) {
       logger.info("Bot engine stopped.");
       resolve();
     };
-    
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
+    disposeShutdown = registerShutdownHandler(shutdown);
   });
 }

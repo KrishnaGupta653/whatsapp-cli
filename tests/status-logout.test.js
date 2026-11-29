@@ -10,10 +10,12 @@ const EXPECTED_AUTH_DIR = getAuthDir();
 
 const destroyClient = vi.fn().mockResolvedValue(undefined);
 const getClient = vi.fn();
+const getOrCreateClient = vi.fn();
+const getState = vi.fn();
 
 vi.mock("../src/core/client.js", () => ({
-  getOrCreateClient: vi.fn(),
-  getState: vi.fn(),
+  getOrCreateClient,
+  getState,
   getClient,
   destroyClient,
 }));
@@ -36,6 +38,10 @@ describe("logout()", () => {
     destroyClient.mockReset();
     destroyClient.mockResolvedValue(undefined);
     getClient.mockReset();
+    getState.mockReset();
+    getState.mockReturnValue("READY");
+    getOrCreateClient.mockReset();
+    getOrCreateClient.mockResolvedValue({ logout: vi.fn().mockResolvedValue(undefined) });
     SessionStoreClear.mockClear();
     rmSpy = vi
       .spyOn(fs, "rm")
@@ -44,6 +50,7 @@ describe("logout()", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     rmSpy.mockRestore();
     existsSpy.mockRestore();
   });
@@ -57,6 +64,7 @@ describe("logout()", () => {
     await logout({ force: true });
 
     expect(clientLogout).toHaveBeenCalled();
+    expect(getOrCreateClient).not.toHaveBeenCalled();
     expect(destroyClient).toHaveBeenCalled();
     expect(rmSpy).toHaveBeenCalledWith(
       EXPECTED_AUTH_DIR,
@@ -97,6 +105,58 @@ describe("logout()", () => {
 
     expect(rmSpy).not.toHaveBeenCalled();
     expect(SessionStoreClear).toHaveBeenCalled();
+  });
+
+  test("connects in a fresh process before logging out", async () => {
+    existsSpy.mockImplementation((p) => p === EXPECTED_AUTH_DIR);
+    const clientLogout = vi.fn().mockResolvedValue(undefined);
+    getClient.mockReturnValue(null);
+    getOrCreateClient.mockResolvedValue({ logout: clientLogout });
+
+    const { logout } = await import("../src/commands/status.js");
+    await logout({ force: true });
+
+    expect(getOrCreateClient).toHaveBeenCalledOnce();
+    expect(clientLogout).toHaveBeenCalledOnce();
+    expect(destroyClient).toHaveBeenCalledOnce();
+  });
+
+  test("warns and clears local auth after a confirmed logout when connecting fails", async () => {
+    existsSpy.mockImplementation((p) => p === EXPECTED_AUTH_DIR);
+    getClient.mockReturnValue(null);
+    getOrCreateClient.mockRejectedValue(new Error("network unavailable"));
+    const { logger } = await import("../src/core/logger.js");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+    const { logout } = await import("../src/commands/status.js");
+    await logout({ force: true });
+
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/linked device may still appear on your phone/i),
+    );
+    expect(rmSpy).toHaveBeenCalled();
+    expect(SessionStoreClear).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  test("times out a hung socket logout and still clears local auth", async () => {
+    vi.useFakeTimers();
+    existsSpy.mockImplementation((p) => p === EXPECTED_AUTH_DIR);
+    getClient.mockReturnValue({ logout: () => new Promise(() => {}) });
+    const { logger } = await import("../src/core/logger.js");
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+
+    const { logout } = await import("../src/commands/status.js");
+    const pending = logout({ force: true });
+    await vi.advanceTimersByTimeAsync(15_000);
+    await pending;
+
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringMatching(/timed out waiting for whatsapp logout/i),
+    );
+    expect(rmSpy).toHaveBeenCalled();
+    expect(SessionStoreClear).toHaveBeenCalled();
+    warn.mockRestore();
   });
 
   test("continues when fs.rm fails (warn, no throw)", async () => {

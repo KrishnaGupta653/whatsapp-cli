@@ -217,7 +217,13 @@ export class BaileysDataStore {
 
   /** @param {import('@whiskeysockets/baileys').BaileysEventEmitter} ev */
   bind(ev) {
-    ev.on("messaging-history.set", ({ chats, contacts, messages }) => {
+    const listeners = [];
+    const on = (event, listener) => {
+      ev.on(event, listener);
+      listeners.push([event, listener]);
+    };
+
+    on("messaging-history.set", ({ chats, contacts, messages }) => {
       if (chats) {
         for (const c of chats) {
           const id = this.normalizeJid(c.id);
@@ -239,14 +245,14 @@ export class BaileysDataStore {
       }
     });
 
-    ev.on("messaging-history.status", ({ status }) => {
+    on("messaging-history.status", ({ status }) => {
       if (status === "complete") {
         this._anySyncReceived = true;
         this._onInitialSync();
       }
     });
 
-    ev.on("chats.set", (chats) => {
+    on("chats.set", (chats) => {
       for (const c of chats) {
         const id = this.normalizeJid(c.id);
         if (id) this.chats.set(id, { ...this.chats.get(id), ...c, id });
@@ -257,7 +263,7 @@ export class BaileysDataStore {
       }
     });
 
-    ev.on("contacts.set", (contacts) => {
+    on("contacts.set", (contacts) => {
       for (const c of contacts) {
         const id = this.normalizeJid(c.id);
         if (id) this.contacts.set(id, { ...this.contacts.get(id), ...c, id });
@@ -268,7 +274,7 @@ export class BaileysDataStore {
       }
     });
 
-    ev.on("chats.upsert", (list) => {
+    on("chats.upsert", (list) => {
       for (const c of list) {
         const id = this.normalizeJid(c.id);
         if (!id) continue;
@@ -277,7 +283,7 @@ export class BaileysDataStore {
       }
     });
 
-    ev.on("chats.update", (list) => {
+    on("chats.update", (list) => {
       for (const patch of list) {
         const id = this.normalizeJid(patch.id);
         if (!id) continue;
@@ -286,7 +292,7 @@ export class BaileysDataStore {
       }
     });
 
-    ev.on("chats.delete", (ids) => {
+    on("chats.delete", (ids) => {
       for (const id of ids) {
         const j = this.normalizeJid(id);
         if (!j) continue;
@@ -298,14 +304,14 @@ export class BaileysDataStore {
       this._compactEvictionHeap();
     });
 
-    ev.on("contacts.upsert", (list) => {
+    on("contacts.upsert", (list) => {
       for (const c of list) {
         const id = this.normalizeJid(c.id);
         if (id) this.contacts.set(id, { ...this.contacts.get(id), ...c, id });
       }
     });
 
-    ev.on("contacts.update", (list) => {
+    on("contacts.update", (list) => {
       for (const patch of list) {
         const id = this.normalizeJid(patch.id);
         if (!id) continue;
@@ -314,11 +320,11 @@ export class BaileysDataStore {
       }
     });
 
-    ev.on("messages.upsert", ({ messages }) => {
+    on("messages.upsert", ({ messages }) => {
       for (const m of messages) this.indexMessage(m);
     });
 
-    ev.on("messages.update", (list) => {
+    on("messages.update", (list) => {
       for (const { key, update } of list) {
         const id = serializeMessageKey(key);
         const prev = this.messages.get(id);
@@ -329,7 +335,14 @@ export class BaileysDataStore {
       }
     });
 
-    ev.on("messages.delete", (u) => this.handleMessagesDelete(u));
+    on("messages.delete", (u) => this.handleMessagesDelete(u));
+
+    return () => {
+      for (const [event, listener] of listeners) {
+        if (typeof ev.off === "function") ev.off(event, listener);
+        else ev.removeListener(event, listener);
+      }
+    };
   }
 
   getMessageBySerializedId(serialized) {

@@ -373,6 +373,9 @@ tail -f logs/wa-cli-default.log
 tail -f logs/wa-cli-work.log
 ```
 
+By default, the CLI does not mark your WhatsApp account online when it connects.
+Set `WA_MARK_ONLINE_ON_CONNECT=1` to enable that presence behavior.
+
 ---
 
 ## Project structure

@@ -2,7 +2,7 @@
  * src/index.js — Public programmatic API
  */
 
-export { getOrCreateClient, getState, getClient, bus, resolveContact, resolveContactInteractive, safeSend, destroyClient } from './core/client.js';
+export { getOrCreateClient, getState, getClient, bus, resolveContact, resolveContactInteractive, safeSend, destroyClient, waitForSync } from './core/client.js';
 export { bus as eventBus, EV } from './core/events.js';
 export { logger, setSilent, setDebug, setVerbose } from './core/logger.js';
 export {

@@ -19,7 +19,7 @@ import dayjs from "dayjs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { getOrCreateClient, resolveContact, safeSend, destroyClient } from "../core/client.js";
-import { bus, EV } from "../core/events.js";
+import { bus, EV, registerShutdownHandler } from "../core/events.js";
 import { logger, setSilent } from "../core/logger.js";
 import { createMessageStore } from "../storage/messages.js";
 import {
@@ -502,7 +502,9 @@ export async function startLiveChat(contactQuery, opts = {}) {
   });
 
   // ─── Graceful exit ───────────────────────────────────────────────────────────
+  let disposeShutdown = () => {};
   function exit() {
+    disposeShutdown();
     bus.removeListener(EV.chatChannel(chatId), incomingHandler);
     bus.removeListener(EV.MSG_ACK, ackHandler);
     rl.close();
@@ -513,10 +515,11 @@ export async function startLiveChat(contactQuery, opts = {}) {
   }
 
   rl.on("SIGINT", exit);
-  
-  // Graceful shutdown on SIGTERM
-  process.on("SIGTERM", async () => {
-    console.log(chalk.dim("\n  Received SIGTERM, shutting down gracefully..."));
+
+  disposeShutdown = registerShutdownHandler(async (signal) => {
+    if (signal === "SIGTERM") {
+      console.log(chalk.dim("\n  Received SIGTERM, shutting down gracefully..."));
+    }
     try {
       await destroyClient();
     } catch (err) {

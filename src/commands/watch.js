@@ -7,7 +7,7 @@ import chalk from "chalk";
 import dayjs from "dayjs";
 import { getOrCreateClient, destroyClient } from "../core/client.js";
 import { startScheduler, stopScheduler } from "../automation/scheduler.js";
-import { bus, EV } from "../core/events.js";
+import { bus, EV, registerShutdownHandler } from "../core/events.js";
 import { logger } from "../core/logger.js";
 import { renderMediaCard } from "../media/renderer.js";
 
@@ -58,7 +58,9 @@ export async function watchMessages(opts = {}) {
 
   // Clean up properly — use a single disposable listener
   await new Promise((resolve) => {
+    let disposeShutdown = () => {};
     const cleanup = async () => {
+      disposeShutdown();
       stopScheduler();
       bus.removeListener(EV.MSG_INCOMING, handler);
       try {
@@ -69,7 +71,6 @@ export async function watchMessages(opts = {}) {
       console.log("\n" + chalk.dim("  Watch stopped.\n"));
       resolve();
     };
-    process.once("SIGINT", cleanup);
-    process.once("SIGTERM", cleanup);
+    disposeShutdown = registerShutdownHandler(cleanup);
   });
 }

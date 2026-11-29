@@ -6,7 +6,7 @@
  */
 
 import EventEmitter from 'events';
-import { logger } from './logger.js';
+import { isDebug, logger } from './logger.js';
 
 class EventBus extends EventEmitter {
   constructor() {
@@ -15,7 +15,7 @@ class EventBus extends EventEmitter {
     this._counts = {};
 
     // Debug: log all events in WA_DEBUG mode
-    if (process.env.WA_DEBUG) {
+    if (isDebug()) {
       const _orig = this.emit.bind(this);
       this.emit = (event, ...args) => {
         if (!event.startsWith('tick')) {
@@ -24,6 +24,16 @@ class EventBus extends EventEmitter {
         return _orig(event, ...args);
       };
     }
+  }
+
+  on(event, listener) {
+    const result = super.on(event, listener);
+    if (isDebug() && this.listenerCount(event) === this.getMaxListeners()) {
+      logger.warn(
+        `Event listener count for "${String(event)}" reached ${this.getMaxListeners()}.`,
+      );
+    }
+    return result;
   }
 
   /** Safe wrapper that removes listener on error */
@@ -38,6 +48,56 @@ class EventBus extends EventEmitter {
 }
 
 export const bus = new EventBus();
+
+const shutdownHandlers = new Set();
+let shutdownInProgress = false;
+
+async function _handleShutdown(signal) {
+  if (shutdownInProgress) return;
+  shutdownInProgress = true;
+  process.exitCode = signal === 'SIGINT' ? 130 : 143;
+  try {
+    for (const handler of [...shutdownHandlers]) {
+      try {
+        await handler(signal);
+      } catch (err) {
+        logger.error(`Shutdown handler failed: ${err.message}`);
+      }
+    }
+  } finally {
+    shutdownInProgress = false;
+  }
+}
+
+function _handleSigint() {
+  void _handleShutdown('SIGINT');
+}
+
+function _handleSigterm() {
+  void _handleShutdown('SIGTERM');
+}
+
+/** Register async cleanup to run once on SIGINT/SIGTERM. */
+export function registerShutdownHandler(handler) {
+  if (typeof handler !== 'function') {
+    throw new TypeError('Shutdown handler must be a function');
+  }
+  if (shutdownHandlers.size === 0) {
+    process.on('SIGINT', _handleSigint);
+    process.on('SIGTERM', _handleSigterm);
+  }
+  shutdownHandlers.add(handler);
+  let registered = true;
+  return () => {
+    if (!registered) return;
+    registered = false;
+    shutdownHandlers.delete(handler);
+    if (shutdownHandlers.size === 0) {
+      process.removeListener('SIGINT', _handleSigint);
+      process.removeListener('SIGTERM', _handleSigterm);
+    }
+  };
+}
 
 // ─── Event name constants ──────────────────────────────────────────────────────
 export const EV = {

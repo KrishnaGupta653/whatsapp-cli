@@ -8,6 +8,7 @@ const replMocks = vi.hoisted(() => ({
   rlInstance: null,
   stopScheduler: vi.fn(),
   startScheduler: vi.fn(),
+  registerShutdownHandler: vi.fn(() => () => {}),
 }));
 
 vi.mock("../src/automation/scheduler.js", () => ({
@@ -29,6 +30,7 @@ vi.mock("../src/core/events.js", () => {
   return {
     bus,
     EV: { MSG_INCOMING: "MSG_INCOMING" },
+    registerShutdownHandler: replMocks.registerShutdownHandler,
   };
 });
 

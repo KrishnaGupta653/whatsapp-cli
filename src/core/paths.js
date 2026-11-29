@@ -44,6 +44,10 @@ export function ensureDataDir() {
   return d;
 }
 
+export function getClientLockPath() {
+  return path.join(getDataDir(), 'client.lock');
+}
+
 export function getAuthDir() {
   return path.join(PROJECT_ROOT, '.wa_auth', getProfile());
 }

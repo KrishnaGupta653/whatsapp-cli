@@ -8,7 +8,7 @@ import readline from "readline";
 import chalk from "chalk";
 import dayjs from "dayjs";
 import { getOrCreateClient, resolveContact, destroyClient } from "../core/client.js";
-import { bus, EV } from "../core/events.js";
+import { bus, EV, registerShutdownHandler } from "../core/events.js";
 import { logger, setSilent as _setSilent } from "../core/logger.js";
 import {
   getTerminalWarning,
@@ -55,7 +55,7 @@ function validateInput(input) {
   return cleaned.slice(0, 10240); // 10KB limit for REPL commands
 }
 
-const VERSION = "2.0.0";
+const VERSION = "3.0.0";
 
 const BANNER = `
 ${chalk.green("╔══════════════════════════════════════════════╗")}
@@ -121,6 +121,7 @@ export async function startREPL(opts = {}) {
   } catch (err) {
     clearInterval(dots);
     process.stdout.write("\n");
+    stopScheduler();
     logger.error(`Connection failed: ${err.message}`);
     throw new Error(`REPL connection failed: ${err.message}`);
   }
@@ -133,9 +134,10 @@ export async function startREPL(opts = {}) {
   });
 
   let _active = rl;
+  let disposeShutdown = () => {};
 
   // Incoming notification in REPL — media-aware
-  bus.on(EV.MSG_INCOMING, (msg) => {
+  const incomingHandler = (msg) => {
     if (msg.fromMe || !_active) return;
 
     readline.clearLine(process.stdout, 0);
@@ -157,7 +159,8 @@ export async function startREPL(opts = {}) {
       );
     }
     _active.prompt(true);
-  });
+  };
+  bus.on(EV.MSG_INCOMING, incomingHandler);
 
   rl.prompt();
 
@@ -179,16 +182,19 @@ export async function startREPL(opts = {}) {
   });
 
   rl.on("close", () => {
+    disposeShutdown();
+    bus.off(EV.MSG_INCOMING, incomingHandler);
     stopScheduler();
     console.log(chalk.dim("\n  Goodbye! 👋"));
     // Let the caller handle process exit
   });
 
   rl.on("SIGINT", () => rl.close());
-  
-  // Graceful shutdown on SIGTERM
-  process.on("SIGTERM", async () => {
-    console.log(chalk.dim("\n  Received SIGTERM, shutting down gracefully..."));
+
+  disposeShutdown = registerShutdownHandler(async (signal) => {
+    if (signal === "SIGTERM") {
+      console.log(chalk.dim("\n  Received SIGTERM, shutting down gracefully..."));
+    }
     try {
       await destroyClient();
     } catch (err) {
