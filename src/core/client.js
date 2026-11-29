@@ -113,14 +113,13 @@ function _contactToWweb(c) {
   };
 }
 
-function _buildLastWwebMessage(sock, store, chatJid) {
-  const list = store.getMessagesForChat(chatJid, 80);
-  const last = list[list.length - 1];
+function _buildLastWwebMessage(store, chatJid) {
+  const last = store.getLastMessageForChat(chatJid);
   if (!last) return null;
   return baileysToWwebMessage(last);
 }
 
-function _buildWwebChat(sock, store, chat) {
+function _buildWwebChat(store, chat) {
   const jid = store.normalizeJid(chat.id);
   const isGroup = isJidGroup(jid);
   let name = chat.name || chat.subject || "";
@@ -136,7 +135,7 @@ function _buildWwebChat(sock, store, chat) {
     isGroup,
     unreadCount: chat.unreadCount ?? 0,
     isMuted: !!chat.isMuted,
-    lastMessage: _buildLastWwebMessage(sock, store, jid),
+    lastMessage: _buildLastWwebMessage(store, jid),
   };
 }
 
@@ -207,14 +206,16 @@ async function _downloadMediaForWm(wm, innerWa, sock) {
 
 function _buildFacade(sock, store) {
   const facade = {
-    async getChats() {
-      const list = [...store.chats.values()].filter((c) => c?.id);
+    async getChats({ limit, unread = false } = {}) {
+      let list = [...store.chats.values()].filter((c) => c?.id);
+      if (unread) list = list.filter((chat) => chat.unreadCount > 0);
       list.sort(
         (a, b) =>
           Number(b.conversationTimestamp || 0) -
           Number(a.conversationTimestamp || 0),
       );
-      return list.map((c) => _buildWwebChat(sock, store, c));
+      if (Number.isFinite(limit)) list = list.slice(0, Math.max(0, limit));
+      return list.map((chat) => _buildWwebChat(store, chat));
     },
 
     async getContacts() {

@@ -83,11 +83,9 @@ function getChatsEquivalent(store, limit) {
       Number(b.conversationTimestamp || 0) -
       Number(a.conversationTimestamp || 0),
   );
-  const withLastMessages = chats.map((chat) => {
-    const messages = store.getMessagesForChat(chat.id, 80);
-    return { chat, lastMessage: messages[messages.length - 1] || null };
+  return chats.slice(0, limit).map((chat) => {
+    return { chat, lastMessage: store.getLastMessageForChat(chat.id) };
   });
-  return withLastMessages.slice(0, limit);
 }
 
 function percentile(sorted, fraction) {
@@ -145,7 +143,7 @@ function measureStoreSize(messageCount) {
 
   for (const limit of [20, 100]) {
     benchmark(
-      `getChats-equivalent/all-previews-${limit}@${messageCount}`,
+      `getChats-equivalent/limit-${limit}@${messageCount}`,
       () => getChatsEquivalent(store, limit),
       { messageCount, chatCount: dataset.chats.length, limit },
     );

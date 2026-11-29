@@ -6,17 +6,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const fetchMessages = vi.fn();
 const sendSeen = vi.fn();
+const getChats = vi.fn(async () => [
+  {
+    name: "Bob",
+    id: { _serialized: "x@c.us" },
+    unreadCount: 1,
+    lastMessage: { type: "chat", body: "hey", timestamp: 1700000000 },
+  },
+]);
 
 vi.mock("../src/core/client.js", () => ({
   getOrCreateClient: vi.fn(async () => ({
-    getChats: vi.fn(async () => [
-      {
-        name: "Bob",
-        id: { _serialized: "x@c.us" },
-        unreadCount: 1,
-        lastMessage: { type: "chat", body: "hey", timestamp: 1700000000 },
-      },
-    ]),
+    getChats,
     getContacts: vi.fn(async () => [
       {
         pushname: "Ann",
@@ -72,6 +73,12 @@ describe("listChats / readMessages / listContacts JSON", () => {
       lastMessage: "hey",
       timestamp: 1700000000000,
     });
+  });
+
+  it("passes the list limit and unread filter to the chat facade", async () => {
+    await listChats({ json: true, limit: "7", unread: true });
+
+    expect(getChats).toHaveBeenCalledWith({ limit: 7, unread: true });
   });
 
   it("readMessages --json emits message rows", async () => {

@@ -153,12 +153,7 @@ function mapWwebMessageToLive(m, contactName, chatId) {
   };
 }
 
-/**
- * Load up to `pageSize` messages older than `cursorSerializedId`.
- * Uses chat.fetchMessages({ limit, before }) with a Message for `before` when
- * resolvable. whatsapp-web.js may ignore `before`; we widen `limit` and take
- * messages that appear before the cursor in the batch (oldest → newest).
- */
+/** Load one bounded page of retained messages older than the cursor. */
 async function fetchOlderMessagesPage(
   chat,
   client,
@@ -167,51 +162,20 @@ async function fetchOlderMessagesPage(
   contactName,
   chatId,
 ) {
-  const maxLimit = 3000;
-  let fetchLimit = Math.min(Math.max(pageSize + 50, 100), maxLimit);
-
-  let beforeMsg = null;
-  try {
-    beforeMsg = await client.getMessageById(cursorSerializedId);
-  } catch (_) {}
-
-  while (fetchLimit <= maxLimit) {
-    const batch = await chat.fetchMessages({
-      limit: fetchLimit,
-      ...(beforeMsg ? { before: beforeMsg } : {}),
-    });
-
-    if (!batch.length) {
-      return { mapped: [], newOldestId: null, exhausted: true };
-    }
-
-    const idx = batch.findIndex((m) => m.id._serialized === cursorSerializedId);
-    if (idx < 0) {
-      fetchLimit = Math.min(fetchLimit + Math.max(pageSize, 50), maxLimit);
-      continue;
-    }
-
-    const olderPool = batch.slice(0, idx);
-    if (olderPool.length === 0) {
-      if (batch.length < fetchLimit) {
-        return { mapped: [], newOldestId: null, exhausted: true };
-      }
-      fetchLimit = Math.min(fetchLimit + Math.max(pageSize, 50), maxLimit);
-      continue;
-    }
-
-    const picked = olderPool.slice(-pageSize);
-    const mapped = picked.map((wm) =>
-      mapWwebMessageToLive(wm, contactName, chatId),
-    );
-    return {
-      mapped,
-      newOldestId: mapped[0].id,
-      exhausted: picked.length < pageSize,
-    };
+  const beforeMsg = await client.getMessageById(cursorSerializedId);
+  if (!beforeMsg) {
+    return { mapped: [], newOldestId: null, exhausted: true };
   }
 
-  return { mapped: [], newOldestId: null, exhausted: true };
+  const batch = await chat.fetchMessages({ limit: pageSize, before: beforeMsg });
+  const mapped = batch.map((wm) =>
+    mapWwebMessageToLive(wm, contactName, chatId),
+  );
+  return {
+    mapped,
+    newOldestId: mapped[0]?.id || null,
+    exhausted: mapped.length < pageSize,
+  };
 }
 
 // ─── Print-guard mutex — prevents interleaved output ──────────────────────────

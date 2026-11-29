@@ -4,6 +4,7 @@
 
 import { describe, test, expect, beforeEach } from 'vitest';
 import { BaileysDataStore } from '../src/core/baileys-store.js';
+import { serializeMessageKey } from '../src/core/baileys-compat.js';
 
 describe('BaileysDataStore', () => {
   let store;
@@ -84,5 +85,213 @@ describe('BaileysDataStore', () => {
     expect(result).toHaveLength(2);
     expect(result[0]).toBe(message1);
     expect(result[1]).toBe(message2);
+  });
+
+  test('updates and deletes messages in the chat index', () => {
+    const message = {
+      key: { remoteJid: 'chat@c.us', id: 'msg1', fromMe: false },
+      messageTimestamp: 1640995200,
+    };
+    const updated = { ...message, messageTimestamp: 1640995300 };
+
+    store.indexMessage(message);
+    store.indexMessage(updated);
+
+    expect(store.getMessagesForChat('chat@c.us')).toEqual([updated]);
+
+    store.handleMessagesDelete({ keys: [message.key] });
+    expect(store.getMessagesForChat('chat@c.us')).toEqual([]);
+  });
+
+  test('keeps chat messages chronologically ordered with stable timestamp ties', () => {
+    const first = {
+      key: { remoteJid: 'chat@c.us', id: 'first', fromMe: false },
+      messageTimestamp: 10,
+    };
+    const second = {
+      key: { remoteJid: 'chat@c.us', id: 'second', fromMe: false },
+      messageTimestamp: 10,
+    };
+    const older = {
+      key: { remoteJid: 'chat@c.us', id: 'older', fromMe: false },
+      messageTimestamp: 9,
+    };
+
+    store.indexMessage(first);
+    store.indexMessage(second);
+    store.indexMessage(older);
+    expect(store.getMessagesForChat('chat@c.us')).toEqual([
+      older,
+      first,
+      second,
+    ]);
+    expect(store.getLastMessageForChat('chat@c.us')).toBe(second);
+
+    const updatedFirst = { ...first, messageTimestamp: 11 };
+    store.indexMessage(updatedFirst);
+    expect(store.getMessagesForChat('chat@c.us')).toEqual([
+      older,
+      second,
+      updatedFirst,
+    ]);
+  });
+
+  test('returns only the bounded page before a retained cursor', () => {
+    const messages = [4, 1, 3, 2, 5].map((timestamp, index) => ({
+      key: {
+        remoteJid: 'chat@c.us',
+        id: `msg${index}`,
+        fromMe: false,
+      },
+      messageTimestamp: timestamp,
+    }));
+    for (const message of messages) store.indexMessage(message);
+
+    expect(
+      store.getMessagesBefore(
+        'chat@c.us',
+        serializeMessageKey(messages[2].key),
+        2,
+      ),
+    ).toEqual([messages[1], messages[3]]);
+  });
+
+  test('applies message updates without duplicating the chat index entry', () => {
+    const handlers = new Map();
+    store.bind({
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+    });
+    const message = {
+      key: { remoteJid: 'chat@c.us', id: 'msg1', fromMe: false },
+      messageTimestamp: 2,
+    };
+    const otherMessage = {
+      key: { remoteJid: 'chat@c.us', id: 'msg2', fromMe: false },
+      messageTimestamp: 1,
+    };
+    store.indexMessage(message);
+    store.indexMessage(otherMessage);
+
+    handlers.get('messages.update')([
+      { key: message.key, update: { status: 3, messageTimestamp: 0 } },
+    ]);
+
+    expect(store.messages.size).toBe(2);
+    expect(store.getMessageBySerializedId(serializeMessageKey(message.key))).toMatchObject({
+      status: 3,
+    });
+    expect(store.getMessagesForChat('chat@c.us')).toEqual([
+      store.getMessageBySerializedId(serializeMessageKey(message.key)),
+      otherMessage,
+    ]);
+  });
+
+  test('evicts the oldest messages above the per-chat capacity', () => {
+    for (let index = 0; index <= 500; index++) {
+      store.indexMessage({
+        key: {
+          remoteJid: 'chat@c.us',
+          id: `msg${index}`,
+          fromMe: false,
+        },
+        messageTimestamp: index,
+      });
+    }
+
+    const messages = store.getMessagesForChat('chat@c.us', 1000);
+    expect(messages).toHaveLength(500);
+    expect(messages[0].key.id).toBe('msg1');
+    expect(messages[499].key.id).toBe('msg500');
+    expect(store.messages.has(serializeMessageKey({
+      remoteJid: 'chat@c.us',
+      id: 'msg0',
+      fromMe: false,
+    }))).toBe(false);
+  });
+
+  test('evicts globally oldest messages above the global capacity', () => {
+    const chatCount = 501;
+    let oldestKey;
+    let nextKey;
+    for (let index = 0; index <= 50_000; index++) {
+      const key = {
+        remoteJid: `chat${index % chatCount}@s.whatsapp.net`,
+        id: `msg${index}`,
+        fromMe: false,
+      };
+      if (index === 0) oldestKey = key;
+      if (index === 1) nextKey = key;
+      store.indexMessage({ key, messageTimestamp: index });
+    }
+
+    expect(store.messages.size).toBe(50_000);
+    expect(store.getMessageBySerializedId(serializeMessageKey(oldestKey))).toBeNull();
+    expect(store.getMessageBySerializedId(serializeMessageKey(nextKey))).not.toBeNull();
+  });
+
+  test('removes indexed messages when their chat is deleted', () => {
+    const handlers = new Map();
+    store.bind({
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+    });
+    store.indexMessage({
+      key: { remoteJid: 'chat@c.us', id: 'msg1', fromMe: false },
+      messageTimestamp: 1,
+    });
+    store.chats.set('chat@s.whatsapp.net', { id: 'chat@s.whatsapp.net' });
+
+    handlers.get('chats.delete')(['chat@c.us']);
+
+    expect(store.chats.size).toBe(0);
+    expect(store.messages.size).toBe(0);
+    expect(store.getMessagesForChat('chat@c.us')).toEqual([]);
+  });
+
+  test('does not treat an empty history batch as initial sync completion', async () => {
+    const handlers = new Map();
+    store.bind({
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+    });
+
+    let resolved = false;
+    const waiting = store.waitForInitialSync(1000).then(() => {
+      resolved = true;
+    });
+
+    handlers.get('messaging-history.set')({
+      chats: [],
+      contacts: [],
+      messages: [],
+    });
+    await Promise.resolve();
+    expect(resolved).toBe(false);
+
+    handlers.get('messaging-history.set')({
+      chats: [{ id: 'chat@c.us' }],
+      contacts: [],
+      messages: [],
+    });
+    await waiting;
+    expect(resolved).toBe(true);
+  });
+
+  test('completes initial sync when Baileys reports an empty sync complete', async () => {
+    const handlers = new Map();
+    store.bind({
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+    });
+
+    const waiting = store.waitForInitialSync(1000);
+    handlers.get('messaging-history.status')({ status: 'complete' });
+
+    await expect(waiting).resolves.toBeUndefined();
   });
 });

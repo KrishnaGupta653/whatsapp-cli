@@ -6,6 +6,18 @@ import { getChatId } from "@whiskeysockets/baileys";
 import { jidNormalizedUser } from "@whiskeysockets/baileys";
 import { serializeMessageKey } from "./baileys-compat.js";
 
+const MAX_MESSAGES_PER_CHAT = 500;
+const MAX_MESSAGES = 50_000;
+
+function messageTimestamp(message) {
+  const timestamp = Number(message?.messageTimestamp || 0);
+  return Number.isFinite(timestamp) ? timestamp : 0;
+}
+
+function compareEntries(a, b) {
+  return a.timestamp - b.timestamp || a.order - b.order;
+}
+
 export class BaileysDataStore {
   /** @type {Map<string, import('@whiskeysockets/baileys').Chat>} */
   chats = new Map();
@@ -13,6 +25,49 @@ export class BaileysDataStore {
   contacts = new Map();
   /** @type {Map<string, import('@whiskeysockets/baileys').WAMessage>} */
   messages = new Map();
+  /** @type {Map<string, Array<{id: string, chatId: string, message: import('@whiskeysockets/baileys').WAMessage, timestamp: number, order: number}>>} */
+  _messagesByChat = new Map();
+  /** @type {Map<string, {id: string, chatId: string|null, message: import('@whiskeysockets/baileys').WAMessage, timestamp: number, order: number}>} */
+  _messageEntries = new Map();
+  /** @type {Array<{id: string, chatId: string|null, message: import('@whiskeysockets/baileys').WAMessage, timestamp: number, order: number}>} */
+  _evictionHeap = [];
+  _nextMessageOrder = 0;
+
+  // ─── History-sync tracking ──────────────────────────────────────────────────
+  /** True once the initial history sync has delivered at least one batch */
+  _initialSyncDone = false;
+  /** Resolvers waiting for the first history batch */
+  _syncWaiters = [];
+  /** Track if we got ANY sync event (not just messaging-history) */
+  _anySyncReceived = false;
+
+  /**
+   * Returns a promise that resolves once the first `messaging-history.set`
+   * OR chats.set/contacts.set event has been received, or after `timeoutMs`.
+   * This lets the CLI wait for chats to load before showing "ready".
+   */
+  waitForInitialSync(timeoutMs = 15_000) {
+    if (this._initialSyncDone || this._anySyncReceived) return Promise.resolve();
+    return new Promise((resolve) => {
+      const onSync = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      const timer = setTimeout(() => {
+        this._syncWaiters = this._syncWaiters.filter((waiter) => waiter !== onSync);
+        resolve();
+      }, timeoutMs);
+      this._syncWaiters.push(onSync);
+    });
+  }
+
+  /** Called internally when the first history batch arrives */
+  _onInitialSync() {
+    if (this._initialSyncDone) return;
+    this._initialSyncDone = true;
+    for (const fn of this._syncWaiters) fn();
+    this._syncWaiters = [];
+  }
 
   /** @param {string} jid */
   normalizeJid(jid) {
@@ -29,15 +84,134 @@ export class BaileysDataStore {
     if (!m?.key) return;
     const id = serializeMessageKey(m.key);
     if (!id) return;
+
+    const previous = this._messageEntries.get(id);
+    if (previous) this._removeFromChatIndex(previous);
+    const chatId = this._messageChatId(m.key);
+    const entry = {
+      id,
+      chatId,
+      message: m,
+      timestamp: messageTimestamp(m),
+      order: previous?.order ?? this._nextMessageOrder++,
+    };
     this.messages.set(id, m);
+    this._messageEntries.set(id, entry);
+    if (chatId) this._insertIntoChatIndex(entry);
+    this._pushEvictionEntry(entry);
+
+    const chatMessages = chatId ? this._messagesByChat.get(chatId) : null;
+    while (chatMessages?.length > MAX_MESSAGES_PER_CHAT) {
+      this._removeMessage(chatMessages[0].id);
+    }
+
+    while (this.messages.size > MAX_MESSAGES) {
+      const oldest = this._popEvictionEntry();
+      if (!oldest) throw new Error("Message eviction index is inconsistent.");
+      if (this._messageEntries.get(oldest.id) === oldest) {
+        this._removeMessage(oldest.id);
+      }
+    }
+    this._compactEvictionHeap();
+  }
+
+  _messageChatId(key) {
+    if (!key) return null;
+    try {
+      const chatId = this.normalizeJid(getChatId(key));
+      if (chatId) return chatId;
+    } catch {}
+    return this.normalizeJid(key.remoteJid) || null;
+  }
+
+  _insertIntoChatIndex(entry) {
+    let chatMessages = this._messagesByChat.get(entry.chatId);
+    if (!chatMessages) {
+      chatMessages = [];
+      this._messagesByChat.set(entry.chatId, chatMessages);
+    }
+    let low = 0;
+    let high = chatMessages.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (compareEntries(chatMessages[middle], entry) <= 0) low = middle + 1;
+      else high = middle;
+    }
+    chatMessages.splice(low, 0, entry);
+  }
+
+  _removeFromChatIndex(entry) {
+    if (!entry.chatId) return;
+    const chatMessages = this._messagesByChat.get(entry.chatId);
+    if (!chatMessages) return;
+    const index = chatMessages.indexOf(entry);
+    if (index >= 0) chatMessages.splice(index, 1);
+    if (!chatMessages.length) this._messagesByChat.delete(entry.chatId);
+  }
+
+  _removeMessage(messageId) {
+    const entry = this._messageEntries.get(messageId);
+    if (entry) {
+      this._removeFromChatIndex(entry);
+      this._messageEntries.delete(messageId);
+    }
+    return this.messages.delete(messageId);
+  }
+
+  _pushEvictionEntry(entry) {
+    const heap = this._evictionHeap;
+    let index = heap.length;
+    heap.push(entry);
+    while (index > 0) {
+      const parent = Math.floor((index - 1) / 2);
+      if (compareEntries(heap[parent], entry) <= 0) break;
+      heap[index] = heap[parent];
+      index = parent;
+    }
+    heap[index] = entry;
+  }
+
+  _popEvictionEntry() {
+    const heap = this._evictionHeap;
+    if (!heap.length) return null;
+    const first = heap[0];
+    const last = heap.pop();
+    if (heap.length) {
+      let index = 0;
+      while (index * 2 + 1 < heap.length) {
+        const left = index * 2 + 1;
+        const right = left + 1;
+        const child =
+          right < heap.length && compareEntries(heap[right], heap[left]) < 0
+            ? right
+            : left;
+        if (compareEntries(last, heap[child]) <= 0) break;
+        heap[index] = heap[child];
+        index = child;
+      }
+      heap[index] = last;
+    }
+    return first;
+  }
+
+  _compactEvictionHeap() {
+    if (this._evictionHeap.length <= Math.max(1000, this.messages.size * 2)) {
+      return;
+    }
+    this._evictionHeap = [];
+    for (const entry of this._messageEntries.values()) {
+      this._pushEvictionEntry(entry);
+    }
   }
 
   /** @param {import('@whiskeysockets/baileys').BaileysEventMap['messages.delete']} update */
   handleMessagesDelete(update) {
     if ("keys" in update && update.keys) {
       for (const k of update.keys) {
-        this.messages.delete(serializeMessageKey(k));
+        const id = serializeMessageKey(k);
+        this._removeMessage(id);
       }
+      this._compactEvictionHeap();
     }
   }
 
@@ -58,6 +232,39 @@ export class BaileysDataStore {
       }
       if (messages) {
         for (const m of messages) this.indexMessage(m);
+      }
+      if (chats?.length || contacts?.length || messages?.length) {
+        this._anySyncReceived = true;
+        this._onInitialSync();
+      }
+    });
+
+    ev.on("messaging-history.status", ({ status }) => {
+      if (status === "complete") {
+        this._anySyncReceived = true;
+        this._onInitialSync();
+      }
+    });
+
+    ev.on("chats.set", (chats) => {
+      for (const c of chats) {
+        const id = this.normalizeJid(c.id);
+        if (id) this.chats.set(id, { ...this.chats.get(id), ...c, id });
+      }
+      if (chats.length) {
+        this._anySyncReceived = true;
+        this._onInitialSync();
+      }
+    });
+
+    ev.on("contacts.set", (contacts) => {
+      for (const c of contacts) {
+        const id = this.normalizeJid(c.id);
+        if (id) this.contacts.set(id, { ...this.contacts.get(id), ...c, id });
+      }
+      if (contacts.length) {
+        this._anySyncReceived = true;
+        this._onInitialSync();
       }
     });
 
@@ -82,8 +289,13 @@ export class BaileysDataStore {
     ev.on("chats.delete", (ids) => {
       for (const id of ids) {
         const j = this.normalizeJid(id);
-        if (j) this.chats.delete(j);
+        if (!j) continue;
+        this.chats.delete(j);
+        for (const entry of [...(this._messagesByChat.get(j) || [])]) {
+          this._removeMessage(entry.id);
+        }
       }
+      this._compactEvictionHeap();
     });
 
     ev.on("contacts.upsert", (list) => {
@@ -113,12 +325,11 @@ export class BaileysDataStore {
         if (!prev) continue;
         const next = { ...prev, ...update };
         if (update.status !== undefined) next.status = update.status;
-        this.messages.set(id, next);
+        this.indexMessage(next);
       }
     });
 
     ev.on("messages.delete", (u) => this.handleMessagesDelete(u));
-
   }
 
   getMessageBySerializedId(serialized) {
@@ -128,33 +339,36 @@ export class BaileysDataStore {
   /** Messages in one chat, oldest first */
   getMessagesForChat(chatJid, limit = 50) {
     const j = this.normalizeJid(chatJid);
-    const out = [];
-    for (const m of this.messages.values()) {
-      if (!m.key) continue;
-      try {
-        const cid = this.normalizeJid(getChatId(m.key));
-        if (cid === j) out.push(m);
-      } catch {
-        const rj = this.normalizeJid(m.key.remoteJid);
-        if (rj === j) out.push(m);
-      }
-    }
-    out.sort(
-      (a, b) =>
-        Number(a.messageTimestamp || 0) - Number(b.messageTimestamp || 0),
-    );
-    if (limit && out.length > limit) return out.slice(-limit);
-    return out;
+    const entries = this._messagesByChat.get(j) || [];
+    const start = limit && entries.length > limit ? entries.length - limit : 0;
+    return entries.slice(start).map((entry) => entry.message);
+  }
+
+  /** Return the newest retained message in a chat. */
+  getLastMessageForChat(chatJid) {
+    const j = this.normalizeJid(chatJid);
+    const messages = this._messagesByChat.get(j);
+    return messages?.[messages.length - 1]?.message || null;
   }
 
   /** @param {string} beforeSerialized — message id; return messages strictly older */
   getMessagesBefore(chatJid, beforeSerialized, pageSize) {
-    const all = this.getMessagesForChat(chatJid, 5000);
-    const idx = all.findIndex(
-      (m) => serializeMessageKey(m.key) === beforeSerialized,
-    );
-    if (idx <= 0) return [];
-    const older = all.slice(0, idx);
-    return older.slice(-pageSize);
+    const j = this.normalizeJid(chatJid);
+    const target = this._messageEntries.get(beforeSerialized);
+    const entries = this._messagesByChat.get(j);
+    const count = Math.max(0, Math.floor(Number(pageSize) || 0));
+    if (!target || target.chatId !== j || !entries || count === 0) return [];
+
+    let low = 0;
+    let high = entries.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (compareEntries(entries[middle], target) < 0) low = middle + 1;
+      else high = middle;
+    }
+    if (entries[low] !== target || low === 0) return [];
+    return entries
+      .slice(Math.max(0, low - count), low)
+      .map((entry) => entry.message);
   }
 }
