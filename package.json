@@ -36,6 +36,7 @@
     "postinstall": "node scripts/postinstall.js",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench": "node --expose-gc scripts/bench/run.js",
     "lint": "eslint src/ bin/ plugins/ tests/ scripts/ --ext .js"
   },
   "dependencies": {
