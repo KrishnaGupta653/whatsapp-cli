@@ -231,13 +231,22 @@ async function _dispatch(input, client, rl, setActive) {
         logger.warn("Usage: chat <contact> [--no-read]");
         break;
       }
+      if (chatArgs.length > 1) {
+        logger.warn(
+          "Use chat <contact>; quote contact names that contain spaces.",
+        );
+        break;
+      }
       rl.pause();
       setActive(null);
-      await startLiveChat(chatArgs[0], { noRead: chatNoRead });
-      startScheduler();
-      setActive(rl);
-      rl.resume();
-      rl.prompt();
+      try {
+        await startLiveChat(chatArgs[0], { noRead: chatNoRead });
+      } finally {
+        startScheduler();
+        setActive(rl);
+        rl.resume();
+        rl.prompt();
+      }
       break;
     }
 

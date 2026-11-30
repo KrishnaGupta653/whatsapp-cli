@@ -35,6 +35,20 @@ describe('BaileysDataStore', () => {
 
     store.indexMessage(message);
     expect(store.messages.size).toBe(1);
+    expect(store.chats.get('test@s.whatsapp.net')).toMatchObject({
+      id: 'test@s.whatsapp.net',
+      conversationTimestamp: 1640995200,
+    });
+  });
+
+  test('does not expose status broadcasts as chats', () => {
+    store.indexMessage({
+      key: { remoteJid: 'status@broadcast', id: 'status1', fromMe: false },
+      messageTimestamp: 1640995200,
+    });
+
+    expect(store.chats.size).toBe(0);
+    expect(store.messages.size).toBe(1);
   });
 
   test('skips indexing messages without key', () => {

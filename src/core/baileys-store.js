@@ -23,6 +23,8 @@ export class BaileysDataStore {
   chats = new Map();
   /** @type {Map<string, import('@whiskeysockets/baileys').Contact>} */
   contacts = new Map();
+  /** @type {Map<string, string>} */
+  lidToPn = new Map();
   /** @type {Map<string, import('@whiskeysockets/baileys').WAMessage>} */
   messages = new Map();
   /** @type {Map<string, Array<{id: string, chatId: string, message: import('@whiskeysockets/baileys').WAMessage, timestamp: number, order: number}>>} */
@@ -79,6 +81,18 @@ export class BaileysDataStore {
     }
   }
 
+  getPhoneJidForLid(jid) {
+    return this.lidToPn.get(this.normalizeJid(jid)) || null;
+  }
+
+  getChatIdForJid(jid) {
+    const normalized = this.normalizeJid(jid);
+    for (const [lid, pn] of this.lidToPn) {
+      if (pn === normalized && this.chats.has(lid)) return lid;
+    }
+    return normalized;
+  }
+
   /** @param {import('@whiskeysockets/baileys').WAMessage} m */
   indexMessage(m) {
     if (!m?.key) return;
@@ -97,7 +111,20 @@ export class BaileysDataStore {
     };
     this.messages.set(id, m);
     this._messageEntries.set(id, entry);
-    if (chatId) this._insertIntoChatIndex(entry);
+    if (chatId) {
+      this._insertIntoChatIndex(entry);
+      if (chatId !== "status@broadcast") {
+        const chat = this.chats.get(chatId) || { id: chatId };
+        this.chats.set(chatId, {
+          ...chat,
+          id: chatId,
+          conversationTimestamp: Math.max(
+            Number(chat.conversationTimestamp || 0),
+            entry.timestamp,
+          ),
+        });
+      }
+    }
     this._pushEvictionEntry(entry);
 
     const chatMessages = chatId ? this._messagesByChat.get(chatId) : null;
@@ -336,6 +363,14 @@ export class BaileysDataStore {
     });
 
     on("messages.delete", (u) => this.handleMessagesDelete(u));
+
+    on("lid-mapping.update", ({ lid, pn }) => {
+      const normalizedLid = this.normalizeJid(lid);
+      const normalizedPn = this.normalizeJid(pn);
+      if (normalizedLid && normalizedPn) {
+        this.lidToPn.set(normalizedLid, normalizedPn);
+      }
+    });
 
     return () => {
       for (const [event, listener] of listeners) {

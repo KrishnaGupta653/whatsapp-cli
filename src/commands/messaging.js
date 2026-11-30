@@ -193,7 +193,11 @@ export async function listChats(opts = {}) {
   const client = await getOrCreateClient();
   const limit = Math.min(parseInt(opts.limit) || 20, 100);
 
-  const chats = await client.getChats({ limit, unread: !!opts.unread });
+  let chats = await client.getChats({ limit, unread: !!opts.unread });
+  if (!chats.length && client.waitForSync) {
+    await client.waitForSync({ timeoutMs: 8_000 });
+    chats = await client.getChats({ limit, unread: !!opts.unread });
+  }
 
   if (opts.json) {
     _emitJson(chats.map(_chatToListJson));

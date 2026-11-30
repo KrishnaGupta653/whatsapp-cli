@@ -12,6 +12,7 @@ const {
   setWsOpen,
   setAutoOpen,
   fireConnection,
+  fireMessages,
   getSockets,
   resetSockets,
 } = vi.hoisted(() => {
@@ -85,6 +86,9 @@ const {
     },
     fireConnection: (update, index = sockets.length - 1) => {
       return sockets[index]?.ev.emit("connection.update", update);
+    },
+    fireMessages: (payload, index = sockets.length - 1) => {
+      return sockets[index]?.ev.emit("messages.upsert", payload);
     },
     getSockets: () => sockets,
     resetSockets: () => {
@@ -190,6 +194,10 @@ vi.mock("@whiskeysockets/baileys", () => ({
     connectionClosed: 428,
     unavailableService: 503,
   },
+  WAMessageStubType: { REVOKE: 1 },
+  WAMessageStatus: { PENDING: 0 },
+  extractMessageContent: (message) => message,
+  getContentType: (message) => Object.keys(message || {})[0],
   downloadMediaMessage: vi.fn(),
   isJidGroup: (j) => String(j).endsWith("@g.us"),
   jidDecode: (j) => ({ user: String(j).split("@")[0] }),
@@ -203,6 +211,7 @@ import {
   destroyClient,
   getState,
   waitForSync,
+  resolveContact,
 } from "../src/core/client.js";
 import {
   bus,
@@ -473,6 +482,63 @@ describe("client heartbeat (Baileys)", () => {
 
     await fireConnection({ receivedPendingNotifications: true });
     await expect(sync).resolves.toBe(true);
+  });
+
+  test("does not print history appends or broadcast status as incoming notifications", async () => {
+    const client = await getOrCreateClient({ heartbeat: false });
+    const incoming = vi.fn();
+    bus.on(EV.MSG_INCOMING, incoming);
+    await getSockets()[0].ev.emit("contacts.upsert", [
+      { id: "1234567890@s.whatsapp.net", notify: "Alice" },
+    ]);
+    await getSockets()[0].ev.emit("lid-mapping.update", {
+      lid: "person@lid",
+      pn: "1234567890@s.whatsapp.net",
+    });
+
+    await fireMessages({
+      type: "append",
+      messages: [
+        {
+          key: { remoteJid: "history@s.whatsapp.net", id: "history-1" },
+          messageTimestamp: 10,
+          message: { conversation: "old message" },
+        },
+      ],
+    });
+    await fireMessages({
+      type: "notify",
+      messages: [
+        {
+          key: { remoteJid: "status@broadcast", id: "status-1" },
+          messageTimestamp: 11,
+          message: { conversation: "status update" },
+        },
+        {
+          key: { remoteJid: "person@lid", id: "new-1" },
+          messageTimestamp: 12,
+          message: { conversation: "new message" },
+        },
+      ],
+    });
+
+    expect(incoming).toHaveBeenCalledTimes(1);
+    expect(incoming.mock.calls[0][0].body).toBe("new message");
+    expect(incoming.mock.calls[0][0].senderName).toBe("Alice");
+    const chats = await client.getChats();
+    expect(chats[0]).toMatchObject({
+      id: { _serialized: "person@lid" },
+      name: "Alice",
+    });
+    expect(client.resolveChatAddress("1234567890@s.whatsapp.net")).toBe(
+      "person@lid",
+    );
+    await expect(resolveContact(client, "Alice")).resolves.toBe("person@lid");
+    expect(chats.map((chat) => chat.id._serialized)).toContain(
+      "history@s.whatsapp.net",
+    );
+
+    bus.off(EV.MSG_INCOMING, incoming);
   });
 
   test("times out waitForSync without delaying client readiness", async () => {

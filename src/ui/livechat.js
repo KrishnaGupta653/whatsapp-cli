@@ -220,7 +220,6 @@ export async function startLiveChat(contactQuery, opts = {}) {
     process.stdout.write(chalk.green(" ready\n"));
   } catch (err) {
     setSilent(false);
-    logger.error(`Connect failed: ${err.message}`);
     throw new Error(`Live chat connection failed: ${err.message}`);
   }
 
@@ -235,8 +234,7 @@ export async function startLiveChat(contactQuery, opts = {}) {
     } catch (_) {}
   } catch (err) {
     setSilent(false);
-    logger.error(`Cannot resolve contact: ${err.message}`);
-    throw new Error(`Cannot resolve contact: ${err.message}`);
+    throw err;
   }
 
   // Local store

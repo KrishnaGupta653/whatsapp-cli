@@ -275,9 +275,10 @@ function _buildWwebChat(store, chat) {
   const isGroup = isJidGroup(jid);
   let name = chat.name || chat.subject || "";
   if (!name && !isGroup) {
-    const c = store.contacts.get(jid);
-    if (c) name = c.notify || c.name || _digitsFromJid(jid);
-    else name = _digitsFromJid(jid) || jid.split("@")[0];
+    const contactJid = store.getPhoneJidForLid(jid) || jid;
+    const c = store.contacts.get(jid) || store.contacts.get(contactJid);
+    if (c) name = c.notify || c.name || _digitsFromJid(contactJid);
+    else name = _digitsFromJid(contactJid) || jid.split("@")[0];
   }
   if (!name) name = jid.split("@")[0];
   return {
@@ -369,19 +370,30 @@ function _buildFacade(sock, store) {
       return list.map((chat) => _buildWwebChat(store, chat));
     },
 
+    waitForSync(options) {
+      return waitForSync(options);
+    },
+
     async getContacts() {
       return [...store.contacts.values()].map(_contactToWweb);
     },
 
+    resolveChatAddress(jid) {
+      return store.getChatIdForJid(
+        store.normalizeJid(_normalizeUserJid(jid)),
+      );
+    },
+
     async getContactById(jid) {
       const j = store.normalizeJid(_normalizeUserJid(jid));
-      const c = store.contacts.get(j);
+      const contactJid = store.getPhoneJidForLid(j) || j;
+      const c = store.contacts.get(j) || store.contacts.get(contactJid);
       if (!c) {
         return {
           id: { _serialized: j },
           pushname: null,
           name: null,
-          number: _digitsFromJid(j),
+          number: _digitsFromJid(contactJid),
           isBusiness: false,
           about: null,
         };
@@ -494,12 +506,20 @@ function _buildFacade(sock, store) {
   return facade;
 }
 
-function _bindIncoming(sock) {
+function _bindIncoming(sock, store) {
   _listenSocket(sock, "messages.upsert", async ({ messages, type }) => {
+    if (type !== "notify") return;
     for (const m of messages) {
       try {
-        if (type === "append" && m.key?.fromMe) continue;
+        if (m.key?.remoteJid === "status@broadcast") continue;
         const enriched = baileysToEnriched(m);
+        const contactJid = store.getPhoneJidForLid(enriched.from) || enriched.from;
+        const contact = store.contacts.get(enriched.from) || store.contacts.get(contactJid);
+        enriched.senderName =
+          contact?.notify ||
+          contact?.name ||
+          _digitsFromJid(contactJid) ||
+          enriched.from;
         bus.emit(EV.MSG_INCOMING, enriched);
         bus.emit(EV.chatChannel(enriched.chatId), enriched);
       } catch (err) {
@@ -588,7 +608,7 @@ async function _startSocket() {
   _store = store;
   _storeDisposer = store.bind(sock.ev);
   _facade = _buildFacade(sock, store);
-  _bindIncoming(sock);
+  _bindIncoming(sock, store);
 
   _listenSocket(sock, "creds.update", saveCreds);
 
@@ -908,14 +928,36 @@ function _groupNameMatches(chats, cleanedLower) {
 
 async function _resolveNameAndGroupMatches(client, cleaned) {
   const cleanedLower = cleaned.toLowerCase();
-  const [contacts, chats] = await Promise.all([
-    client.getContacts(),
-    client.getChats(),
-  ]);
-  return [
-    ..._contactNameMatches(contacts, cleanedLower, cleaned),
-    ..._groupNameMatches(chats, cleanedLower),
-  ];
+  const collectMatches = async () => {
+    const [contacts, chats] = await Promise.all([
+      client.getContacts(),
+      client.getChats(),
+    ]);
+    const contactMatches = _contactNameMatches(
+      contacts,
+      cleanedLower,
+      cleaned,
+    ).map((match) => ({
+      ...match,
+      jid: client.resolveChatAddress?.(match.jid) || match.jid,
+    }));
+    const matches = [
+      ...contactMatches,
+      ...chats
+        .filter((chat) => (chat.name || "").toLowerCase().includes(cleanedLower))
+        .map((chat) => ({
+          jid: chat.id._serialized,
+          line: `${chat.name || "Chat"}${chat.isGroup ? " (group)" : ""}`,
+        })),
+    ];
+    return [...new Map(matches.map((match) => [match.jid, match])).values()];
+  };
+  let matches = await collectMatches();
+  if (!matches.length && client.waitForSync) {
+    await client.waitForSync({ timeoutMs: 8_000 });
+  }
+  if (!matches.length) matches = await collectMatches();
+  return matches;
 }
 
 export async function resolveContact(client, query) {

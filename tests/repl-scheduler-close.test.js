@@ -9,6 +9,7 @@ const replMocks = vi.hoisted(() => ({
   stopScheduler: vi.fn(),
   startScheduler: vi.fn(),
   registerShutdownHandler: vi.fn(() => () => {}),
+  startLiveChat: vi.fn(),
 }));
 
 vi.mock("../src/automation/scheduler.js", () => ({
@@ -54,7 +55,7 @@ vi.mock("../src/commands/contacts.js", () => ({
 }));
 
 vi.mock("../src/ui/livechat.js", () => ({
-  startLiveChat: vi.fn().mockResolvedValue(undefined),
+  startLiveChat: replMocks.startLiveChat,
 }));
 
 vi.mock("../src/commands/watch.js", () => ({
@@ -100,6 +101,7 @@ describe("REPL close and scheduler", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     replMocks.rlInstance = null;
+    replMocks.startLiveChat.mockReset().mockResolvedValue(undefined);
   });
 
   test("stopScheduler is called when readline closes", async () => {
@@ -107,5 +109,20 @@ describe("REPL close and scheduler", () => {
     expect(replMocks.rlInstance).toBeDefined();
     replMocks.rlInstance.close();
     expect(replMocks.stopScheduler).toHaveBeenCalledTimes(1);
+  });
+
+  test("restores the REPL prompt after a chat fails to open", async () => {
+    replMocks.startLiveChat.mockRejectedValueOnce(
+      new Error('Cannot resolve contact: No match for "budget"'),
+    );
+    await startREPL({ banner: false });
+    const rl = replMocks.rlInstance;
+    const promptCount = rl.prompt.mock.calls.length;
+
+    rl.emit("line", "chat budget");
+    await vi.waitFor(() => expect(rl.resume).toHaveBeenCalledOnce());
+
+    expect(rl.pause).toHaveBeenCalledOnce();
+    expect(rl.prompt.mock.calls.length).toBeGreaterThan(promptCount);
   });
 });
