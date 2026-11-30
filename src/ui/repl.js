@@ -1,5 +1,5 @@
 /**
- * src/ui/repl.js  v2
+ * src/ui/repl.js  v3
  * Interactive REPL shell — fixed _activeRL leak, media-aware notifications,
  * unified command dispatch, tab completion, autocomplete suggestions
  */
@@ -27,6 +27,13 @@ import { startLiveChat } from "./livechat.js";
 import { watchMessages } from "../commands/watch.js";
 import { startBot } from "../bot/engine.js";
 import { showStatus, logout } from "../commands/status.js";
+import { runDoctor } from "../commands/doctor.js";
+import {
+  getReplHistoryPath,
+  loadReplHistory,
+  REPL_HISTORY_LIMIT,
+  saveReplHistory,
+} from "./history.js";
 import {
   scheduleMessage,
   listScheduled,
@@ -78,6 +85,7 @@ ${chalk.bold("  ─── Messaging ───")}
 ${chalk.bold("  ─── Monitoring ───")}
   ${chalk.cyan("watch")} ${chalk.gray("[--groups] [--filter <kw>]")}      Stream all messages live
   ${chalk.cyan("status")} ${chalk.gray("[--refresh]")}                     Connection & session info
+  ${chalk.cyan("doctor")}                                      Local setup diagnostics
 
 ${chalk.bold("  ─── Automation ───")}
   ${chalk.cyan("bot")} ${chalk.gray("[--config path] [--hot-reload] [--dry-run]")}    Start bot engine
@@ -126,11 +134,15 @@ export async function startREPL(opts = {}) {
     throw new Error(`REPL connection failed: ${err.message}`);
   }
 
+  const historyPath = getReplHistoryPath();
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
     prompt: chalk.greenBright("wa❯ "),
     completer: _completer,
+    history: loadReplHistory({ historyPath }),
+    historySize: REPL_HISTORY_LIMIT,
+    removeHistoryDuplicates: true,
   });
 
   let _active = rl;
@@ -182,6 +194,9 @@ export async function startREPL(opts = {}) {
   });
 
   rl.on("close", () => {
+    if (!saveReplHistory(rl.history, { historyPath })) {
+      logger.debug("Could not save REPL command history.");
+    }
     disposeShutdown();
     bus.off(EV.MSG_INCOMING, incomingHandler);
     stopScheduler();
@@ -343,6 +358,10 @@ async function _dispatch(input, client, rl, setActive) {
       await showStatus({ refresh: rest.includes("--refresh") });
       break;
 
+    case "doctor":
+      await runDoctor();
+      break;
+
     case "logout": {
       await logout({ force: rest.includes("-f") || rest.includes("--force") });
       break;
@@ -369,16 +388,17 @@ async function _dispatch(input, client, rl, setActive) {
     }
 
     case "scheduled": {
-      const pending = listScheduled();
-      if (!pending.length) {
+      const scheduled = listScheduled({ includeFailed: true });
+      if (!scheduled.length) {
         logger.info("No scheduled messages.");
         break;
       }
-      console.log(chalk.bold(`\n  Scheduled Messages (${pending.length})\n`));
-      for (const t of pending) {
+      console.log(chalk.bold(`\n  Scheduled Messages (${scheduled.length})\n`));
+      for (const t of scheduled) {
         const eta = dayjs(t.sendAt).format("MMM D HH:mm");
+        const status = String(t.failedAt ? "failed" : "pending").padEnd(7);
         console.log(
-          `  ${chalk.gray(t.id.slice(-8))}  ${chalk.cyan(eta)}  ${chalk.white(t.chatId.split("@")[0].padEnd(14))}  ${t.message.slice(0, 40)}`,
+          `  ${chalk.gray(t.id.slice(-8))}  ${chalk.cyan(eta)}  ${t.failedAt ? chalk.red(status) : chalk.dim(status)}  ${chalk.white(t.chatId.split("@")[0].padEnd(14))}  ${t.message.slice(0, 40)}`,
         );
       }
       console.log();
@@ -479,6 +499,7 @@ const CMDS = [
   "watch",
   "bot",
   "status",
+  "doctor",
   "logout",
   "schedule",
   "scheduled",

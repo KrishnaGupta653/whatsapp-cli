@@ -559,6 +559,10 @@ describe("client heartbeat (Baileys)", () => {
       "person@lid",
     );
     await expect(resolveContact(client, "Alice")).resolves.toBe("person@lid");
+    const message = await client.getMessageById("false_person@lid_new-1");
+    await expect(message.getChat()).resolves.toMatchObject({
+      id: { _serialized: "person@lid" },
+    });
     expect(chats.map((chat) => chat.id._serialized)).toContain(
       "history@s.whatsapp.net",
     );

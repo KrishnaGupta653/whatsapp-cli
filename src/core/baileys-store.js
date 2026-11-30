@@ -10,8 +10,8 @@ import {
 } from "./baileys-compat.js";
 import { logger } from "./logger.js";
 
-const MAX_MESSAGES_PER_CHAT = 500;
-const MAX_MESSAGES = 50_000;
+export const MAX_MESSAGES_PER_CHAT = 500;
+export const MAX_MESSAGES = 50_000;
 
 function messageTimestamp(message) {
   const timestamp = Number(message?.messageTimestamp || 0);

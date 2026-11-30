@@ -1,10 +1,8 @@
 # WhatsApp CLI v3 — Elite Edition
 
-> A production-grade, terminal-native WhatsApp client with live chat, inline media rendering, automation engine, plugin ecosystem, and lightning-fast performance.
+> A terminal-native WhatsApp client with live chat, local history, media tools, automation, and plugins.
 
-⚡ **10x faster** than web-based solutions • 🪶 **25x lighter** memory usage • 🛡️ **Native protocol** reliability
-
-Built with **Baileys** (native WhatsApp protocol) for maximum speed and reliability.
+Built with Baileys, an unofficial WhatsApp Web protocol library. Use it responsibly and in accordance with WhatsApp's terms.
 
 ```
 ╔══════════════════════════════════════════════╗
@@ -20,7 +18,7 @@ Built with **Baileys** (native WhatsApp protocol) for maximum speed and reliabil
 
 | Dependency | Version | Notes |
 |-----------|---------|-------|
-| Node.js   | ≥ 18.0.0 | Required |
+| Node.js   | ≥ 20.0.0 | Required |
 | better-sqlite3 | Auto-installed | Optional - falls back to JSON storage if unavailable |
 
 **Platform support:** Windows 10+, macOS 12+, Linux (x64/ARM64/ARM)
@@ -77,7 +75,7 @@ These apply to **all** subcommands. You can place `--profile` / `-v` before or a
 
 | Flag | Commands | Description |
 |------|----------|-------------|
-| `--json` | `list`, `read`, `contacts`, `status` | Print a single JSON document/array on stdout (no ANSI); logs stay on stderr. |
+| `--json` | `list`, `read`, `contacts`, `status`, `doctor` | Print a single JSON document/array on stdout (no ANSI); logs stay on stderr. |
 | `--no-read` | `read`, `chat` (and REPL `read` / `chat`) | Do not call `sendSeen()` — stealth viewing without read receipts. |
 | `--refresh` | `list`, `read`, `contacts`, `status` | Connect and wait for WhatsApp sync instead of relying on saved local data. |
 | `--dry-run` | `send`, `bot` | **`send`:** resolve the contact and validate the message, but do not send. **`bot`:** run rules and plugins but log `[DRY RUN]` instead of delivering (also applies to `safeSend` / `client.sendMessage`). |
@@ -86,14 +84,10 @@ These apply to **all** subcommands. You can place `--profile` / `-v` before or a
 
 ## ⚡ Performance
 
-This CLI is built for **speed and efficiency**:
-
-- **⚡ 2-5 second startup** (vs 30-60s for web-based tools)
-- **🪶 ~45MB memory usage** (vs 800MB+ for browser-based solutions)  
-- **🚀 Instant command responses** (<100ms vs 1-3s)
-- **🛡️ Native WhatsApp protocol** (more reliable than web scraping)
-
-See [PERFORMANCE.md](PERFORMANCE.md) for detailed benchmarks.
+The repository includes a reproducible synthetic store benchmark. It reports
+median and p95 latency for bounded in-memory operations; it does **not** measure
+live WhatsApp connection, QR, or delivery latency. See
+[PERFORMANCE.md](PERFORMANCE.md) for scope and how to run it.
 
 ## Quick start
 
@@ -120,6 +114,7 @@ wa watch --groups               # Stream incoming messages
 wa bot --hot-reload             # Automation bot + plugins
 wa bot --dry-run                # Bot without sending (rules/plugins still run)
 wa status --json | jq .         # Machine-readable status
+wa doctor                        # Check local setup without connecting
 wa logout                       # Logout and clear session
 ```
 
@@ -145,11 +140,17 @@ wa❯ schedule <contact> <minutes> <message>
 wa❯ scheduled
 wa❯ cancel <task-id>
 wa❯ status [--refresh]
+wa❯ doctor
 wa❯ logout [-f]
 wa❯ clear
 wa❯ help
 wa❯ exit
 ```
+
+The REPL keeps up to 500 recent navigation commands in
+`data/<profile>/repl-history.txt`, so arrow-key history survives restarts.
+Commands that can contain message text or local file paths (`send`, `sendfile`,
+and `schedule`) are intentionally never written to that file.
 
 **Contact formats:** phone (`919876543210`, `+91 987 654 3210`), partial contact name (`John`), partial **group chat name** (e.g. `read "Family"`), or JID (`919876543210@c.us`, `...@g.us`).
 
@@ -167,6 +168,7 @@ wa❯ exit
 | `wa watch` | Global stream (`--groups`, `--filter`) |
 | `wa bot` | Bot engine (`--config`, `--hot-reload`, `--dry-run`) |
 | `wa status` | Connection / session (`--refresh`, `--json`) |
+| `wa doctor` | Local setup diagnostics; does not connect (`--json`) |
 | `wa logout` | End session (`-f` / `--force`) |
 
 ---
@@ -185,7 +187,7 @@ By default, live chat marks the thread as read when history loads and when new m
 | `/search <query>` | Search in this chat |
 | `/info` | Contact info |
 | `/media` | List received media |
-| `/download [id]` | Download last (or specific) media + preview |
+| `/download` | Download the last received media + preview |
 | `/schedule <min> <message>` | Schedule a message |
 | `/status` | Connection status |
 | `/mute` | Silence incoming notifications |
@@ -228,9 +230,9 @@ the existing JSON output shapes remain unchanged.
 
 ## Multi-account
 
-Each **profile** keeps its own WhatsApp LocalAuth folder and data directory:
+Each **profile** keeps its own Baileys auth folder and data directory:
 
-- Auth: `.wwebjs_auth/<profile>/`
+- Auth: `.wa_auth/<profile>/`
 - Data: `data/<profile>/` (messages, scheduled tasks, media, session meta)
 - Logs: `logs/wa-cli-<profile>.log`
 
@@ -276,7 +278,7 @@ NO_COLOR=1 wa read Bob --limit 10
 
 ## Media support
 
-WhatsApp CLI v2 supports all media types inline:
+WhatsApp CLI v3 supports these media types inline:
 
 | Type | Terminal display | Download |
 |------|-----------------|----------|
@@ -345,13 +347,21 @@ wa❯ scheduled
 wa❯ cancel sched-abc123
 ```
 
-Tasks persist in `data/<profile>/scheduled.json` (scheduler ticks every 15 seconds).
+Tasks persist in `data/<profile>/scheduled.json` (scheduler ticks every 15
+seconds while the REPL, bot, watch, or live-chat process is running). This CLI
+does not install a background service: a closed CLI cannot send a task until a
+scheduler-owning command is running again. Failed sends retry with bounded
+backoff and become visible as failed tasks rather than retrying indefinitely.
 
 ---
 
 ## Plugin development
 
-Bots can load JavaScript plugins from `./plugins/`. For the full API (`msg` shape, handler signature, hot reload, safety rules), see **[docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)**.
+Bots can load JavaScript plugins from `./plugins/`. Plugins are fully trusted
+local code: they can access the authenticated client, filesystem, process, and
+network. Only install plugins you have reviewed. For the API (`msg` shape,
+handler signature, hot reload, and safety rules), see
+**[docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)**.
 
 ---
 
@@ -370,7 +380,7 @@ Bots can load JavaScript plugins from `./plugins/`. For the full API (`msg` shap
 
 | Feature | Implementation |
 |---------|-----------------|
-| Session storage | `whatsapp-web.js` LocalAuth (per profile) |
+| Session storage | Baileys multi-file auth state (per profile) |
 | Log redaction | Sensitive patterns redacted in logs |
 | Input sanitization | Control chars stripped; length limits |
 | Plugin isolation | try/catch per handler |

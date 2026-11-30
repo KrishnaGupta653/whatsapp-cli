@@ -208,8 +208,8 @@ function _messageFromJson(message) {
 }
 
 class SQLiteStore {
-  constructor() {
-    this.file = path.join(getDataDir(), "messages.db");
+  constructor(dataDir) {
+    this.file = path.join(dataDir, "messages.db");
     this.hadExistingDatabase =
       fs.existsSync(this.file) && fs.statSync(this.file).size > 0;
     this.db = new Database(this.file);
@@ -506,11 +506,10 @@ class SQLiteStore {
 }
 
 class JSONStore {
-  constructor() {
-    const dir = getDataDir();
-    this._messagesFile = path.join(dir, "messages.json");
-    this._chatsFile = path.join(dir, "chats.json");
-    this._contactsFile = path.join(dir, "contacts.json");
+  constructor(dataDir) {
+    this._messagesFile = path.join(dataDir, "messages.json");
+    this._chatsFile = path.join(dataDir, "chats.json");
+    this._contactsFile = path.join(dataDir, "contacts.json");
     this._messages = _parseJsonFile(this._messagesFile, {});
     this._chats = _parseJsonFile(this._chatsFile, {});
     this._contacts = _parseJsonFile(this._contactsFile, {});
@@ -752,7 +751,15 @@ function _phoneDigits(value) {
 }
 
 export class MessageStore {
-  constructor() {
+  constructor({ dataDir, backend = "auto" } = {}) {
+    if (!["auto", "sqlite", "json"].includes(backend)) {
+      throw new Error(`Unsupported message storage backend: ${backend}`);
+    }
+    if (dataDir !== undefined && (typeof dataDir !== "string" || !dataDir.trim())) {
+      throw new Error("Message storage dataDir must be a non-empty path");
+    }
+    this.dataDir = dataDir ? path.resolve(dataDir) : null;
+    this.backend = backend;
     this._store = null;
     this._ready = false;
     this._closed = false;
@@ -764,19 +771,29 @@ export class MessageStore {
 
   async _ensureReady() {
     if (this._ready) return;
-    await _ensureInitialized();
-    ensureDataDir();
-    if (useSQLite) {
-      const store = new SQLiteStore();
-      try {
-        await store.initialize();
-      } catch (err) {
-        store.close();
-        throw err;
-      }
-      this._store = store;
+    const dataDir = this.dataDir || getDataDir();
+    if (this.dataDir) fs.mkdirSync(dataDir, { recursive: true });
+    else ensureDataDir();
+
+    if (this.backend === "json") {
+      this._store = new JSONStore(dataDir);
     } else {
-      this._store = new JSONStore();
+      await _ensureInitialized();
+      if (this.backend === "sqlite" && !useSQLite) {
+        throw new Error("SQLite storage was requested but better-sqlite3 is unavailable");
+      }
+      if (useSQLite) {
+        const store = new SQLiteStore(dataDir);
+        try {
+          await store.initialize();
+        } catch (err) {
+          store.close();
+          throw err;
+        }
+        this._store = store;
+      } else {
+        this._store = new JSONStore(dataDir);
+      }
     }
     this._ready = true;
     this._closed = false;
@@ -1025,8 +1042,8 @@ export class MessageStore {
   }
 }
 
-export async function createMessageStore() {
-  const store = new MessageStore();
+export async function createMessageStore(options) {
+  const store = new MessageStore(options);
   await store._ensureReady();
   return store;
 }

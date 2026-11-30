@@ -3,7 +3,6 @@
  */
 
 import makeWASocket, {
-  Browsers,
   DisconnectReason,
   downloadMediaMessage,
   isJidGroup,
@@ -58,7 +57,6 @@ const MAX_RECONNECT = 10;
 const BASE_RECONNECT_MS = 2000;
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const CONNECTION_STABLE_MS = 30_000;
-const MAX_MESSAGE_LENGTH = 65536;
 const MARK_ONLINE_ON_CONNECT =
   process.env.WA_MARK_ONLINE_ON_CONNECT === "1";
 
@@ -480,6 +478,7 @@ function _buildFacade(sock, store) {
               const wm = baileysToWwebMessage(message);
               wm.raw = message;
               wm._baileysRef = message;
+              wm.getChat = () => facade.getChatById(message.key.remoteJid);
               wm.downloadMedia = () =>
                 _downloadMediaForWm(wm, message, sock);
               return wm;
@@ -504,6 +503,7 @@ function _buildFacade(sock, store) {
       const wm = baileysToWwebMessage(wa);
       wm.raw = wa;
       wm._baileysRef = wa;
+    wm.getChat = () => facade.getChatById(wa.key.remoteJid);
       wm.downloadMedia = () => _downloadMediaForWm(wm, wa, sock);
       return wm;
     },

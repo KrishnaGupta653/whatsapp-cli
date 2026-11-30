@@ -34,6 +34,24 @@ afterEach(async () => {
 });
 
 describe("JSON message persistence fallback", () => {
+  it("supports an explicit JSON backend in an isolated data directory", async () => {
+    const isolatedDir = path.join(dataDir, "json-profile");
+    store = await createMessageStore({ dataDir: isolatedDir, backend: "json" });
+    await store.save({
+      id: "false_123@s.whatsapp.net_isolated",
+      chatId: "123@s.whatsapp.net",
+      body: "isolated",
+      timestamp: 1,
+    });
+    await store.flush();
+
+    expect(fs.existsSync(path.join(isolatedDir, "messages.json"))).toBe(true);
+    expect(fs.existsSync(path.join(dataDir, "messages.json"))).toBe(false);
+    expect(await store.getMessages("123@s.whatsapp.net", 10)).toMatchObject([
+      { body: "isolated" },
+    ]);
+  });
+
   it("keeps the existing message format and indexes acknowledgement updates", async () => {
     store = await createMessageStore();
     await store.save({

@@ -1,5 +1,5 @@
 /**
- * src/core/terminal.js  v2
+ * src/core/terminal.js  v3
  * Cross-platform terminal utilities — Windows CMD, PowerShell, WSL, macOS, Linux
  */
 
@@ -24,8 +24,9 @@ export const ANSI_SUPPORT = (() => {
 
 export const READLINE_TTY = process.stdout.isTTY === true;
 
-// Try enabling VT processing on legacy Windows
-if (IS_WINDOWS && !IS_WSL) {
+// Try enabling VT processing on legacy Windows. JSON commands must never write
+// terminal control bytes before their machine-readable stdout payload.
+if (IS_WINDOWS && !IS_WSL && process.env.WA_CLI_JSON !== '1') {
   try { process.stdout.write('\x1b[0m'); } catch (_) {}
 }
 

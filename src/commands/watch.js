@@ -1,5 +1,5 @@
 /**
- * src/commands/watch.js  v2
+ * src/commands/watch.js  v3
  * Global message watcher — fixed SIGINT accumulation, media rendering, search
  */
 

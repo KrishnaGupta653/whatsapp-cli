@@ -1,44 +1,29 @@
 # Changelog
 
-## v3.0.0 — Baileys Rewrite (Performance Revolution)
+## Unreleased
 
-**🚀 BREAKING CHANGE: Complete rewrite using Baileys for 10x performance improvement**
+- Correct package metadata, supported Node.js version, npm contents, and license.
+- Replace unverified performance claims with benchmark methodology.
+- Fix live-chat local search and media listing; implement notification muting.
+- Make scheduler retries bounded and recover safely from a corrupt schedule file.
+- Add `wa doctor` and clean JSON output for terminal diagnostics.
+- Persist privacy-filtered REPL navigation history per profile.
+- Add contribution conduct and pull-request verification guidance.
 
-### Revolutionary Performance Improvements
-- **⚡ 10x faster startup** - 2-5 seconds vs 30-60 seconds
-- **🪶 25x lighter memory usage** - 45MB vs 800MB+ 
-- **🚀 40x faster commands** - <100ms response vs 1-3 seconds
-- **🛡️ Native WhatsApp protocol** - More reliable than web scraping
-- **📱 Instant QR codes** - No more 15-second delays
+## v3.0.0 — Baileys rewrite
 
-### Technical Changes
-- **Replaced whatsapp-web.js + Puppeteer with @whiskeysockets/baileys**
-- **Removed Chrome browser dependency** - Pure Node.js implementation
-- **New session format** - `.wa_auth/` instead of `.wwebjs_auth/`
-- **WebSocket-based connection** - Direct to WhatsApp servers
-- **Multi-file authentication** - More robust session management
+### Breaking changes
 
-### Migration Required
-- **Re-scan QR code** - Authentication systems are incompatible
-- **Session files moved** - Old `.wwebjs_auth/` preserved but not used
-- **Same CLI interface** - All commands work exactly the same
-- See [MIGRATION.md](MIGRATION.md) for complete migration guide
+- Replaced `whatsapp-web.js` and its browser dependency with Baileys.
+- Authentication moved to `.wa_auth/`; existing sessions must be paired again.
+- The transport now uses the WhatsApp Web protocol through Baileys.
 
-### Compatibility Maintained
-- **All existing commands work** - REPL, live chat, bot engine, scheduler
-- **Same user experience** - Interface unchanged, just faster
-- **Profile support** - `wa profiles` shows both old and new sessions
-- **Plugin system** - All plugins continue to work
+### Migration notes
 
-### Performance Benchmarks
-| Metric | Before | After | Improvement |
-|--------|---------|-------|-------------|
-| Startup time | 45s | 3s | **15x faster** |
-| Memory usage | 800MB | 45MB | **18x lighter** |
-| Command response | 2s | 0.05s | **40x faster** |
-| QR generation | 15s | 0.1s | **150x faster** |
-
-This is the most significant performance improvement in WhatsApp CLI history! 🎉
+- Consult [MIGRATION.md](MIGRATION.md) before updating an existing installation.
+- Historic startup, memory, and latency comparisons were removed because they
+  did not have a reproducible methodology. Current performance work is scoped
+  in [PERFORMANCE.md](PERFORMANCE.md).
 
 ---
 

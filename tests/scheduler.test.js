@@ -54,6 +54,19 @@ describe('Scheduler', () => {
     expect(listScheduled().some(t => t.id === id)).toBe(false);
   });
 
+  test('persists retry state and does not retry again before backoff expires', async () => {
+    const id = await scheduleMessage('retry-test@c.us', 'retry me', Date.now(), 'retry');
+    vi.mocked(safeSend).mockRejectedValueOnce(new Error('offline'));
+
+    await tickScheduler();
+    const [task] = listScheduled().filter((entry) => entry.id === id);
+    expect(task).toMatchObject({ attempts: 1, lastError: 'offline' });
+    expect(task.nextAttemptAt).toBeGreaterThan(Date.now());
+
+    await tickScheduler();
+    expect(safeSend).toHaveBeenCalledTimes(1);
+  });
+
   test('startScheduler does not double-initialize', () => {
     const spy = vi.spyOn(globalThis, 'setInterval');
     startScheduler();

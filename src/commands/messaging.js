@@ -1,5 +1,5 @@
 /**
- * src/commands/messaging.js  v2
+ * src/commands/messaging.js  v3
  * list, send, read, sendMedia — with media rendering and input sanitization
  */
 
@@ -327,19 +327,18 @@ export async function listChats(opts = {}) {
 
 // ─── Send Message ──────────────────────────────────────────────────────────────
 export async function sendMessage(contactQuery, message, opts = {}) {
-  const client = await getOrCreateClient();
   const safe = sanitize(message);
   if (!safe.trim()) {
-    logger.warn("Empty message — not sent.");
-    return;
+    throw new Error("Message must not be empty");
   }
+
+  const client = await getOrCreateClient();
 
   let chatId;
   try {
     chatId = await resolveContact(client, contactQuery);
   } catch (err) {
-    logger.error(`Cannot resolve contact: ${err.message}`);
-    return;
+    throw new Error(`Cannot resolve contact: ${err.message}`);
   }
 
   if (opts.dryRun) {
@@ -353,25 +352,23 @@ export async function sendMessage(contactQuery, message, opts = {}) {
     await safeSend(chatId, safe);
     if (!opts.quiet) logger.success(`Sent to ${contactQuery}`);
   } catch (err) {
-    logger.error(`Failed to send: ${err.message}`);
+    throw new Error(`Failed to send: ${err.message}`);
   }
 }
 
 // ─── Send Media File ───────────────────────────────────────────────────────────
 export async function sendMedia(contactQuery, filePath, caption, opts = {}) {
-  const client = await getOrCreateClient();
-
   if (!fs.existsSync(filePath)) {
-    logger.error(`File not found: ${filePath}`);
-    return;
+    throw new Error(`File not found: ${filePath}`);
   }
+
+  const client = await getOrCreateClient();
 
   let chatId;
   try {
     chatId = await resolveContact(client, contactQuery);
   } catch (err) {
-    logger.error(`Cannot resolve contact: ${err.message}`);
-    return;
+    throw new Error(`Cannot resolve contact: ${err.message}`);
   }
 
   try {
@@ -384,7 +381,7 @@ export async function sendMedia(contactQuery, filePath, caption, opts = {}) {
         `Media sent to ${contactQuery}: ${path.basename(filePath)}`,
       );
   } catch (err) {
-    logger.error(`Failed to send media: ${err.message}`);
+    throw new Error(`Failed to send media: ${err.message}`);
   }
 }
 
@@ -427,16 +424,14 @@ export async function readMessages(contactQuery, opts = {}) {
         contactName = c.pushname || c.name || contactName;
       } catch (_) {}
     } catch (err) {
-      logger.error(`Cannot resolve contact: ${err.message}`);
-      return;
+      throw new Error(`Cannot resolve contact: ${err.message}`);
     }
 
     let chat;
     try {
       chat = await client.getChatById(chatId);
     } catch (err) {
-      logger.error(`Chat not found: ${err.message}`);
-      return;
+      throw new Error(`Chat not found: ${err.message}`);
     }
 
     messages = await chat.fetchMessages({ limit });

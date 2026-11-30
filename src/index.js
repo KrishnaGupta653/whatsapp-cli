@@ -24,6 +24,7 @@ export { listChats, sendMessage, readMessages, sendMedia } from './commands/mess
 export { listContacts, normalizeContactsLimit, contactDisplayName, contactMatchesSearch } from './commands/contacts.js';
 export { watchMessages } from './commands/watch.js';
 export { showStatus, logout } from './commands/status.js';
+export { createDoctorReport, printDoctorReport, runDoctor } from './commands/doctor.js';
 export { scheduleMessage, listScheduled, cancelScheduled, startScheduler } from './automation/scheduler.js';
 export { renderMediaCard, downloadMedia } from './media/renderer.js';
 export { canSend, waitForSlot } from './core/ratelimit.js';

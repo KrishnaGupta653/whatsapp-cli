@@ -25,7 +25,7 @@ async function verifyBaileys() {
   }
 }
 
-console.log("\n🟢  WhatsApp CLI v2 — Setup\n");
+console.log("\nWhatsApp CLI v3 — Setup\n");
 
 // Check Node version
 const [major] = process.versions.node.split(".").map(Number);

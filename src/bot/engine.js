@@ -1,5 +1,5 @@
 /**
- * src/bot/engine.js  v2
+ * src/bot/engine.js  v3
  * Plugin-based bot engine — fixed hot reload, plugin sandboxing, error isolation,
  * command routing, rate limiting, rule matching with regex/time/user/group filters
  */

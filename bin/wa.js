@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * WhatsApp CLI v2 — Entry point
+ * WhatsApp CLI v3 — Entry point
  */
 
 import chalk from 'chalk';
@@ -64,7 +64,7 @@ const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'
 
 program
   .name('wa')
-  .description('🟢 WhatsApp CLI v2 — Elite terminal client with live chat, media, bot & automation')
+  .description('WhatsApp CLI v3 — terminal client with live chat, media, bot & automation')
   .version(pkg.version, '-V, --version')
   .option('--profile <name>', 'Session profile (separate auth under .wa_auth/<name>, data under data/<name>)')
   .option('-v, --verbose', 'Verbose debug logging (same as WA_DEBUG=1)')
@@ -293,6 +293,22 @@ program.command('status')
       await _flushAndExit(0);
     } catch (err) {
       console.error(`Status error: ${err.message}`);
+      await _flushAndExit(1);
+    }
+  });
+
+// ─── DOCTOR ────────────────────────────────────────────────────────────────────
+program.command('doctor')
+  .description('Check local setup, profile directories, and terminal support')
+  .option('--json', 'Print one JSON diagnostic object to stdout (no ANSI)')
+  .action(async (opts) => {
+    try {
+      if (opts.json) enableJsonCliMode();
+      const { runDoctor } = await import('../src/commands/doctor.js');
+      const ok = await runDoctor(opts);
+      await _flushAndExit(ok ? 0 : 1);
+    } catch (err) {
+      console.error(`Doctor error: ${err.message}`);
       await _flushAndExit(1);
     }
   });

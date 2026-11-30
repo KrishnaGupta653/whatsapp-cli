@@ -1,144 +1,65 @@
-# Performance Comparison: Baileys vs whatsapp-web.js
+# Performance methodology and results
 
-## Before (whatsapp-web.js + Puppeteer)
-- ⏱️ **Connection Time**: 30-60 seconds
-- 🧠 **Memory Usage**: 200-500 MB (Chrome browser)
-- 💾 **Dependencies**: 50+ packages (Puppeteer, Chrome, etc.)
-- 🔄 **Reconnect Time**: 15-30 seconds
-- 📱 **QR Generation**: 10-15 seconds
-- 🚀 **Command Response**: 1-3 seconds
-- 🔗 **Protocol**: Web scraping (fragile)
+`npm run bench` measures three separate scopes:
 
-## After (Baileys)
-- ⚡ **Connection Time**: 2-5 seconds (10x faster)
-- 🪶 **Memory Usage**: 20-50 MB (25x lighter)
-- 📦 **Dependencies**: 10 packages (native protocol)
-- ⚡ **Reconnect Time**: 1-3 seconds (10x faster)
-- 📱 **QR Generation**: Instant
-- 🚀 **Command Response**: <100ms (30x faster)
-- 🛡️ **Protocol**: Native WhatsApp protocol (robust)
+- **In-memory store:** synthetic Baileys chat/message listing, history, and
+  insertion operations. Datasets range from 1,000 to 200,000 generated
+  messages. The memory sample generates 500,000 and reports the retained count.
+- **Local storage:** `MessageStore` reads, searches, and batched writes against
+  SQLite and the JSON backend. Each backend uses synthetic data in a unique
+  temporary directory under the operating system temp directory.
+- **Cold local process:** fresh child-process timings for `wa --version` and
+  importing the REPL module. These are not WhatsApp connection timings.
 
-## Real-World Impact
+No live WhatsApp connection, QR pairing, message delivery, reconnect, or media
+throughput is measured. The benchmark does not read or modify `.wa_auth/` or a
+user profile.
 
-### Startup Performance
-```bash
-# Before (whatsapp-web.js)
-$ time wa
-# ~45 seconds to first prompt
+## Reproduce
 
-# After (Baileys)
-$ time wa  
-# ~3 seconds to first prompt
+The harness uses 5 warmups and 30 measured samples, reports median and p95 (as
+well as min/max), and records Node, OS, CPU, dataset, and retention metadata in
+`bench-results/<label>.json`. Use a unique label to avoid replacing an earlier
+result; the default label is `baseline`.
+
+```powershell
+$env:BENCH_LABEL = 'storage-YYYYMMDD'
+npm run bench
+Remove-Item Env:\BENCH_LABEL
 ```
 
-### Memory Efficiency
-```bash
-# Before: Chrome + Node.js
-PID    COMMAND      %CPU %MEM
-1234   node         15.0 45.2  # 450MB
-1235   chrome       25.0 35.8  # 350MB
-# Total: ~800MB
+`BENCH_SEED` and `BENCH_CHATS` can be set to change the in-memory fixture.
+SQLite/JSON reads run on an already-open store with 8 chats and 250 messages
+per chat (2,000 messages total); JSON loads its fixture into memory when the
+store opens. Read/search fixture setup and teardown are excluded from timings.
+Each write sample creates an empty store and times enqueueing 100 synthetic
+messages plus `MessageStore.flush()`; setup, verification, and cleanup are
+excluded. These figures describe local API operations on this fixture, not
+cold-start file loading or guaranteed physical-media flush latency.
 
-# After: Just Node.js
-PID    COMMAND      %CPU %MEM  
-1234   node         2.0  4.5   # 45MB
-# Total: ~45MB
-```
+## Sample results
 
-### Network Efficiency
-- **Before**: HTTP requests to WhatsApp Web (rate limited)
-- **After**: Direct WebSocket to WhatsApp servers (native protocol)
+Run: `storage-20261201` on 2026-12-01
+Environment: Node `v22.12.0`; Windows `win32 10.0.26300`; x64; 12th Gen Intel
+Core i7-12650H; 16 logical CPUs; 16.83 GB RAM. In-memory seed: `20261129`,
+400 chats. Values are milliseconds; each row is median / p95.
 
-### Reliability Improvements
-- **Before**: Breaks when WhatsApp updates web UI
-- **After**: Uses official WhatsApp protocol (stable)
+| Scope | Operation | Fixture | Median | p95 |
+|---|---|---:|---:|---:|
+| In-memory | Chat listing, limit 20 | 200,000 generated messages | 0.0561 | 0.0624 |
+| In-memory | History read, limit 30 | 200,000 generated messages | 0.0009 | 0.0010 |
+| In-memory | Older history, limit 20 | 200,000 generated messages | 0.0013 | 0.0014 |
+| In-memory | Insert 100,000 messages | 200,000 existing messages | 228.9457 | 244.0719 |
+| SQLite | Read 50 messages | 250 messages in target chat | 0.2038 | 0.2761 |
+| SQLite | Search `search-token-7` | 250 messages in target chat | 0.1673 | 0.2326 |
+| SQLite | Write and flush 100 messages | Empty store | 0.6112 | 0.8672 |
+| JSON | Read 50 messages | 250 messages in target chat | 0.0055 | 0.0176 |
+| JSON | Search `search-token-7` | 250 messages in target chat | 0.0243 | 0.0565 |
+| JSON | Write and flush 100 messages | Empty store | 1.5693 | 1.8621 |
+| Cold process | `wa --version` | Fresh child process | 88.5690 | 94.3087 |
+| Cold process | Import REPL module | Fresh child process | 532.3687 | 553.6357 |
 
-### Battery Impact (on development machine)
-- **Before**: High CPU usage from Chrome rendering
-- **After**: Minimal CPU usage (no browser)
-
-## Benchmark Results
-
-| Metric | whatsapp-web.js | Baileys | Improvement |
-|--------|-----------------|---------|-------------|
-| Cold start | 45s | 3s | **15x faster** |
-| Memory usage | 800MB | 45MB | **18x lighter** |
-| QR generation | 15s | 0.1s | **150x faster** |
-| Send message | 2s | 0.05s | **40x faster** |
-| List contacts | 5s | 0.1s | **50x faster** |
-| Reconnect | 30s | 2s | **15x faster** |
-
-## Why Baileys is Superior
-
-### 1. **Native Protocol Implementation**
-- Direct WebSocket connection to WhatsApp servers
-- No browser overhead or web scraping
-- Uses the same protocol as WhatsApp mobile apps
-
-### 2. **Lightweight Architecture**
-- Pure Node.js implementation
-- No Puppeteer/Chrome dependencies
-- Minimal memory footprint
-
-### 3. **Better Session Management**
-- Multi-file authentication state
-- Faster session restoration
-- More reliable persistence
-
-### 4. **Robust Reconnection**
-- Built-in WebSocket reconnection logic
-- Handles network changes gracefully
-- Faster recovery from disconnections
-
-### 5. **Developer Experience**
-- Faster development cycles
-- Lower resource usage during development
-- More predictable behavior
-
-## Migration Benefits
-
-Users migrating from the old implementation will immediately notice:
-
-1. **⚡ Lightning-fast startup** - No more waiting 30+ seconds
-2. **🪶 Much lower resource usage** - Laptop fans won't spin up
-3. **🔄 Instant reconnections** - Network changes handled smoothly  
-4. **📱 Immediate QR codes** - No delay for authentication
-5. **🚀 Responsive commands** - Everything feels snappy
-
-## Technical Details
-
-### Connection Flow Comparison
-
-**whatsapp-web.js (Old)**:
-```
-Launch Chrome → Load WhatsApp Web → Wait for UI → Inject scripts → Generate QR → Scan → Wait for auth → Ready
-(30-60 seconds)
-```
-
-**Baileys (New)**:
-```
-Connect WebSocket → Generate QR → Scan → Authenticate → Ready
-(2-5 seconds)
-```
-
-### Resource Usage
-
-**whatsapp-web.js (Old)**:
-- Node.js process: ~100MB
-- Chrome browser: ~400MB
-- Chrome renderer: ~200MB
-- Chrome GPU process: ~100MB
-- **Total: ~800MB**
-
-**Baileys (New)**:
-- Node.js process: ~45MB
-- **Total: ~45MB**
-
-This makes the WhatsApp CLI suitable for:
-- 🖥️ **Server deployments** (low memory usage)
-- 💻 **Development machines** (doesn't slow down your computer)
-- 🐳 **Docker containers** (smaller images, faster startup)
-- ☁️ **Cloud functions** (faster cold starts)
-- 🔋 **Battery-powered devices** (lower CPU usage)
-
-The new Baileys-based implementation truly delivers on the promise of being "the best CLI ever built by humankind" with world-class performance! 🚀
+The memory sample generated 500,000 messages and retained 50,000, matching the
+in-memory store's global cap. Compare results only with the same harness,
+fixture settings, and a recorded environment; synthetic local timings do not
+predict WhatsApp service or network performance.

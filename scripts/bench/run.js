@@ -1,10 +1,15 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { BaileysDataStore } from "../../src/core/baileys-store.js";
+import {
+  BaileysDataStore,
+  MAX_MESSAGES,
+  MAX_MESSAGES_PER_CHAT,
+} from "../../src/core/baileys-store.js";
 import { serializeMessageKey } from "../../src/core/baileys-compat.js";
+import { createMessageStore } from "../../src/storage/messages.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const WARMUPS = 5;
@@ -12,6 +17,9 @@ const RUNS = 30;
 const SIZES = [1_000, 10_000, 40_000, 200_000];
 const CHAT_COUNT = Number(process.env.BENCH_CHATS || 400);
 const SEED = Number(process.env.BENCH_SEED || 20261129);
+const STORAGE_CHAT_COUNT = 8;
+const STORAGE_MESSAGES_PER_CHAT = 250;
+const STORAGE_WRITE_COUNT = 100;
 const label = process.env.BENCH_LABEL || "baseline";
 const results = [];
 
@@ -96,6 +104,7 @@ function summarize(name, durations, details = {}) {
   const sorted = [...durations].sort((a, b) => a - b);
   return {
     name,
+    category: "in-memory-store",
     warmups: WARMUPS,
     runs: RUNS,
     minMs: sorted[0],
@@ -104,6 +113,45 @@ function summarize(name, durations, details = {}) {
     maxMs: sorted[sorted.length - 1],
     ...details,
   };
+}
+
+async function benchmarkAsync(name, operation, details = {}, verify) {
+  for (let i = 0; i < WARMUPS; i++) {
+    const result = await operation();
+    await verify?.(result);
+  }
+  const durations = [];
+  for (let i = 0; i < RUNS; i++) {
+    const start = process.hrtime.bigint();
+    const result = await operation();
+    durations.push(Number(process.hrtime.bigint() - start) / 1e6);
+    await verify?.(result);
+  }
+  results.push(summarize(name, durations, details));
+}
+
+async function benchmarkPreparedAsync(
+  name,
+  setup,
+  operation,
+  details = {},
+  verify,
+) {
+  const durations = [];
+  for (let i = 0; i < WARMUPS + RUNS; i++) {
+    global.gc();
+    const subject = await setup();
+    try {
+      const start = process.hrtime.bigint();
+      const result = await operation(subject);
+      const duration = Number(process.hrtime.bigint() - start) / 1e6;
+      await verify?.(subject, result);
+      if (i >= WARMUPS) durations.push(duration);
+    } finally {
+      await subject.dispose();
+    }
+  }
+  results.push(summarize(name, durations, details));
 }
 
 function benchmark(name, operation, details = {}) {
@@ -229,7 +277,142 @@ function measureColdProcess(name, args) {
     }
     if (i >= WARMUPS) durations.push(duration);
   }
-  results.push(summarize(name, durations, { process: "fresh child" }));
+  results.push(
+    summarize(name, durations, {
+      category: "cold-process",
+      process: "fresh child",
+    }),
+  );
+}
+
+function makeStorageMessage(chatId, index) {
+  return {
+    id: `storage-message-${index}`,
+    chatId,
+    body: `synthetic storage message ${index} search-token-${index % 10}`,
+    timestamp: 1_700_000_000_000 + index * 1_000,
+    fromMe: index % 3 === 0,
+    type: "chat",
+  };
+}
+
+function createStorageFixtureDirectory(backend) {
+  return mkdtempSync(path.join(os.tmpdir(), `wa-cli-bench-${backend}-`));
+}
+
+async function createStorageFixture(backend) {
+  const dataDir = createStorageFixtureDirectory(backend);
+  try {
+    const store = await createMessageStore({ dataDir, backend });
+    return {
+      dataDir,
+      store,
+      async dispose() {
+        try {
+          await store.close();
+        } finally {
+          rmSync(dataDir, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (err) {
+    rmSync(dataDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+async function measureDurableStorageBackend(backend) {
+  const fixture = await createStorageFixture(backend);
+  const targetChat = "bench-storage-0000@g.us";
+  const storageDetails = {
+    category: "local-storage",
+    backend,
+    fixtureChats: STORAGE_CHAT_COUNT,
+    fixtureMessagesPerChat: STORAGE_MESSAGES_PER_CHAT,
+    fixtureMessages: STORAGE_CHAT_COUNT * STORAGE_MESSAGES_PER_CHAT,
+  };
+
+  try {
+    for (let chatIndex = 0; chatIndex < STORAGE_CHAT_COUNT; chatIndex++) {
+      const chatId = `bench-storage-${String(chatIndex).padStart(4, "0")}@g.us`;
+      fixture.store.enqueueChat({
+        id: chatId,
+        subject: `Synthetic storage chat ${chatIndex}`,
+        conversationTimestamp: 1_700_000_000 + chatIndex,
+      });
+      for (let messageIndex = 0; messageIndex < STORAGE_MESSAGES_PER_CHAT; messageIndex++) {
+        fixture.store.enqueueMessage(
+          makeStorageMessage(
+            chatId,
+            chatIndex * STORAGE_MESSAGES_PER_CHAT + messageIndex,
+          ),
+        );
+      }
+    }
+    await fixture.store.flush();
+
+    const expectedReadCount = 50;
+    const expectedSearchCount = Math.ceil(STORAGE_MESSAGES_PER_CHAT / 10);
+    const verifyRead = (messages) => {
+      if (messages.length !== expectedReadCount) {
+        throw new Error(`${backend} fixture read returned ${messages.length} messages`);
+      }
+    };
+    const verifySearch = (messages) => {
+      if (messages.length !== expectedSearchCount) {
+        throw new Error(`${backend} fixture search returned ${messages.length} messages`);
+      }
+    };
+    verifyRead(await fixture.store.getMessages(targetChat, expectedReadCount));
+    verifySearch(await fixture.store.search(targetChat, "search-token-7", 100));
+
+    await benchmarkAsync(
+      `${backend}/read-50`,
+      () => fixture.store.getMessages(targetChat, expectedReadCount),
+      { ...storageDetails, operation: "read", limit: expectedReadCount },
+      verifyRead,
+    );
+    await benchmarkAsync(
+      `${backend}/search-token-7`,
+      () => fixture.store.search(targetChat, "search-token-7", 100),
+      { ...storageDetails, operation: "search", limit: 100 },
+      verifySearch,
+    );
+  } finally {
+    await fixture.dispose();
+  }
+
+  const writeDetails = {
+    category: "local-storage",
+    backend,
+    operation: "write-and-flush",
+    insertedMessages: STORAGE_WRITE_COUNT,
+    fixtureMessages: 0,
+  };
+  await benchmarkPreparedAsync(
+    `${backend}/write-flush-${STORAGE_WRITE_COUNT}`,
+    () => createStorageFixture(backend),
+    async ({ store }) => {
+      for (let index = 0; index < STORAGE_WRITE_COUNT; index++) {
+        store.enqueueMessage(
+          makeStorageMessage("bench-write@g.us", 1_000_000 + index),
+        );
+      }
+      await store.flush();
+    },
+    writeDetails,
+    async ({ store }) => {
+      const messages = await store.getMessages(
+        "bench-write@g.us",
+        STORAGE_WRITE_COUNT,
+      );
+      if (messages.length !== STORAGE_WRITE_COUNT) {
+        throw new Error(
+          `${backend} flushed write benchmark persisted ${messages.length} messages`,
+        );
+      }
+    },
+  );
 }
 
 console.log(`Benchmark ${label}: ${RUNS} samples after ${WARMUPS} warmups`);
@@ -253,6 +436,10 @@ const oneHourMemory = {
   heapUsedBytesAfterGc: process.memoryUsage().heapUsed,
   retainedMessages: oneHourStore.messages.size,
 };
+
+for (const backend of ["sqlite", "json"]) {
+  await measureDurableStorageBackend(backend);
+}
 
 measureColdProcess("cold-wa-version", ["bin/wa.js", "--version"]);
 measureColdProcess("cold-repl-import", [
@@ -280,14 +467,25 @@ const output = {
   results,
   memory,
   simulatedOneHour: oneHourMemory,
+  retention: {
+    maxInMemoryMessages: MAX_MESSAGES,
+    maxInMemoryMessagesPerChat: MAX_MESSAGES_PER_CHAT,
+    generatedMessagesForMemorySample: memory.messageCount,
+    retainedMessagesForMemorySample: memory.retainedMessages,
+  },
+  localStorageFixture: {
+    directory: "unique temporary directory under os.tmpdir()",
+    backends: ["sqlite", "json"],
+    chats: STORAGE_CHAT_COUNT,
+    messagesPerChat: STORAGE_MESSAGES_PER_CHAT,
+    messagesForReadAndSearch: STORAGE_CHAT_COUNT * STORAGE_MESSAGES_PER_CHAT,
+    messagesPerWriteSample: STORAGE_WRITE_COUNT,
+    writeTiming: "enqueue plus flush; fixture setup, verification, and cleanup excluded",
+  },
   skipped: [
     {
-      name: "database-served commands",
-      reason: "Offline-first DB reads are not implemented yet; no real profile/data was accessed.",
-    },
-    {
       name: "live WhatsApp connection",
-      reason: "Requires explicit owner permission and a disposable profile; not run.",
+      reason: "No real account or network operations are used by this benchmark.",
     },
   ],
 };
@@ -306,5 +504,5 @@ console.table(
     maxMs: maxMs.toFixed(2),
   })),
 );
-console.log(`Memory after 500k messages: ${memory.heapUsedBytesAfterGc} heap bytes`);
+console.log(`Memory after generating ${memory.messageCount} messages (retained ${memory.retainedMessages}): ${memory.heapUsedBytesAfterGc} heap bytes`);
 console.log(`Results written to ${path.relative(ROOT, resultsFile)}`);

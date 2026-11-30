@@ -12,18 +12,23 @@
     "src/",
     "plugins/",
     "config/",
-    "scripts/postinstall.js",
+    "scripts/",
     "README.md",
     "CHANGELOG.md",
+    "MIGRATION.md",
+    "PERFORMANCE.md",
+    "QUICK_START.md",
+    "CODE_OF_CONDUCT.md",
+    "docs/",
     "LICENSE"
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/whatsapp-cli/whatsapp-cli.git"
+    "url": "git+https://github.com/KrishnaGupta653/whatsapp-cli.git"
   },
-  "homepage": "https://github.com/whatsapp-cli/whatsapp-cli#readme",
+  "homepage": "https://github.com/KrishnaGupta653/whatsapp-cli#readme",
   "bugs": {
-    "url": "https://github.com/whatsapp-cli/whatsapp-cli/issues"
+    "url": "https://github.com/KrishnaGupta653/whatsapp-cli/issues"
   },
   "scripts": {
     "start": "node bin/wa.js",
@@ -55,14 +60,20 @@
     "strip-ansi": "^7.1.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "devDependencies": {
     "eslint": "^8.57.0",
-    "vitest": "^2.1.8"
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2"
   },
   "optionalDependencies": {
     "better-sqlite3": "^9.4.3"
+  },
+  "overrides": {
+    "music-metadata": "11.16.1",
+    "sharp": "0.35.6",
+    "ws": "8.23.1"
   },
   "keywords": [
     "whatsapp",

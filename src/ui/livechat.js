@@ -1,5 +1,5 @@
 /**
- * src/ui/livechat.js  v2
+ * src/ui/livechat.js  v3
  * ═══════════════════════════════════════════════════════════════
  *  LIVE CHAT — Real-time terminal session with:
  *  • Race-condition-free dual event loop (mutex-guarded print)
@@ -151,6 +151,15 @@ function mapWwebMessageToLive(m, contactName, chatId) {
       : null,
     chatId,
   };
+}
+
+export async function searchStoredMessages(store, chatId, query, limit = 20) {
+  return store.search(chatId, query, limit);
+}
+
+export async function getStoredMediaMessages(store, chatId, limit = 100) {
+  const messages = await store.getMessages(chatId, limit);
+  return messages.filter((message) => message.hasMedia);
 }
 
 /** Load one bounded page of retained messages older than the cursor. */
@@ -381,6 +390,7 @@ export async function startLiveChat(contactQuery, opts = {}) {
 
   // Track last received message for /download
   let _lastMediaMsg = null;
+  let notificationsMuted = false;
   // Track ACKs: id → line reference (we re-render on update)
   const _pendingAcks = new Map();
 
@@ -388,6 +398,7 @@ export async function startLiveChat(contactQuery, opts = {}) {
   const incomingHandler = (msg) => {
     if (msg.chatId !== chatId) return;
     if (msg.hasMedia) _lastMediaMsg = msg;
+    if (notificationsMuted && !msg.fromMe) return;
 
     const current = rl.line || "";
 
@@ -451,6 +462,10 @@ export async function startLiveChat(contactQuery, opts = {}) {
         },
         promptStr: PROMPT,
         formatMsg,
+        toggleNotificationsMute: () => {
+          notificationsMuted = !notificationsMuted;
+          return notificationsMuted;
+        },
       });
       redraw();
       return;
@@ -553,6 +568,7 @@ async function _handleCmd(
     setOldestCursor,
     promptStr,
     formatMsg,
+    toggleNotificationsMute,
   },
 ) {
   const parts = text.split(/\s+/);
@@ -573,10 +589,10 @@ async function _handleCmd(
   /search <query>      Search messages in this chat
   /info                Contact info
   /media               List received media
-  /download [id]       Download last (or specific) media file
+  /download            Download the last received media file
   /schedule <min> <msg> Schedule a message N minutes from now
   /status              Connection status
-  /mute                Silence incoming notifications
+  /mute                Toggle incoming-message notifications in this chat
   /exit                Leave chat
 
   Tip: >3 hello  — same as /reply 3 hello
@@ -762,7 +778,7 @@ async function _handleCmd(
         break;
       }
       const query = args.join(" ");
-      const results = store.search(chatId, query, 20);
+      const results = await searchStoredMessages(store, chatId, query, 20);
       if (!results.length) {
         console.log(chalk.dim(`  No messages found for "${query}"`));
         break;
@@ -794,6 +810,10 @@ async function _handleCmd(
     }
 
     case "/download": {
+      if (args.length) {
+        console.log(chalk.dim("  Usage: /download (downloads the last received media file)"));
+        break;
+      }
       const msg = lastMediaMsg();
       if (!msg) {
         console.log(chalk.dim("  No media received yet in this session."));
@@ -850,7 +870,7 @@ async function _handleCmd(
     }
 
     case "/media": {
-      const msgs = store.getMessages(chatId, 100).filter((m) => m.hasMedia);
+      const msgs = await getStoredMediaMessages(store, chatId, 100);
       if (!msgs.length) {
         console.log(chalk.dim("  No saved media messages."));
         break;
@@ -864,6 +884,12 @@ async function _handleCmd(
         );
       }
       console.log();
+      break;
+    }
+
+    case "/mute": {
+      const muted = toggleNotificationsMute();
+      console.log(chalk.dim(`  Incoming notifications ${muted ? "muted" : "unmuted"}.`));
       break;
     }
 

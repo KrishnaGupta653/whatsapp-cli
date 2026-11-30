@@ -43,6 +43,27 @@ afterEach(async () => {
 });
 
 describe("SQLite message persistence", () => {
+  it("supports an explicit SQLite backend in an isolated data directory", async () => {
+    const isolatedDir = path.join(dataDir, "sqlite-profile");
+    store = await createMessageStore({
+      dataDir: isolatedDir,
+      backend: "sqlite",
+    });
+    await store.save({
+      id: "false_123@s.whatsapp.net_isolated",
+      chatId: "123@s.whatsapp.net",
+      body: "isolated",
+      timestamp: 1,
+    });
+    await store.flush();
+
+    expect(fs.existsSync(path.join(isolatedDir, "messages.db"))).toBe(true);
+    expect(fs.existsSync(path.join(dataDir, "messages.db"))).toBe(false);
+    expect(await store.getMessages("123@s.whatsapp.net", 10)).toMatchObject([
+      { body: "isolated" },
+    ]);
+  });
+
   it("refuses to downgrade a database from a newer schema version", async () => {
     const dbPath = path.join(dataDir, "messages.db");
     const future = new Database(dbPath);

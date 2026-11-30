@@ -1,5 +1,5 @@
 /**
- * src/commands/status.js  v2
+ * src/commands/status.js  v3
  * Connection status, session info, logout with confirmation
  */
 

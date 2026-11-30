@@ -2,12 +2,10 @@
 
 ## 🚀 What Changed
 
-We've completely rewritten the WhatsApp CLI to use **Baileys** (native WhatsApp protocol) instead of **whatsapp-web.js** (browser automation). This brings massive performance improvements:
-
-- ⚡ **10x faster startup** (2-5s vs 30-60s)
-- 🪶 **25x lighter memory usage** (45MB vs 800MB+)
-- 🚀 **40x faster commands** (<100ms vs 2-3s)
-- 🛡️ **More reliable** (native protocol vs web scraping)
+We've rewritten the WhatsApp CLI to use **Baileys** instead of
+**whatsapp-web.js**. The authentication formats are incompatible, so migration
+requires a new linked-device scan. Connection and resource use depend on the
+machine, network, and WhatsApp service; see PERFORMANCE.md for measured scope.
 
 ## 🔄 What You Need to Do
 
@@ -25,7 +23,7 @@ wa  # Will show QR code - scan with your phone
 npm uninstall whatsapp-web.js puppeteer
 
 # Install new dependencies  
-npm install @whiskeysockets/baileys@^6.7.21
+npm install
 
 # Or just run
 npm install  # Will install correct versions
@@ -71,17 +69,13 @@ Available profiles:
 ### Before (whatsapp-web.js)
 ```bash
 $ time wa
-# 45+ seconds to connect
-# 800MB+ memory usage
-# Slow command responses
+# Legacy behavior varies by browser, machine, and network.
 ```
 
 ### After (Baileys)  
 ```bash
 $ time wa
-# 3-5 seconds to connect  
-# 45MB memory usage
-# Instant command responses
+# Measure the current CLI with npm run bench.
 ```
 
 ## 🔧 API Changes (For Developers)
@@ -135,7 +129,7 @@ await client.sendMessage(jid, {
 
 ### "Module not found: @whiskeysockets/baileys"
 ```bash
-npm install @whiskeysockets/baileys@^6.7.21
+npm install
 ```
 
 ### "QR code not showing"
