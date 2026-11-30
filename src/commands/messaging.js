@@ -7,8 +7,16 @@ import chalk from "chalk";
 import path from "path";
 import fs from "fs";
 import dayjs from "dayjs";
-import { getOrCreateClient, resolveContact, safeSend } from "../core/client.js";
+import {
+  getClient,
+  getOrCreateClient,
+  getState,
+  resolveContact,
+  safeSend,
+} from "../core/client.js";
 import { logger } from "../core/logger.js";
+import { createMessageStore } from "../storage/messages.js";
+import { getLastSyncLabel } from "../storage/session.js";
 import { renderMediaCard as _renderMediaCard, getTypeMeta } from "../media/renderer.js";
 import { pad, termWidth, confirmYesNo } from "../core/terminal.js";
 import { lookup } from "mime-types";
@@ -127,6 +135,48 @@ function _chatToListJson(chat) {
   };
 }
 
+function _cachedChatToWweb(chat) {
+  const timestamp = Number(chat.last_ts) || 0;
+  return {
+    id: { _serialized: chat.chat_id },
+    name: chat.name || chat.subject || chat.chat_id,
+    isGroup: Boolean(chat.is_group),
+    unreadCount: Number(chat.unread_count) || 0,
+    isMuted: Boolean(chat.is_muted),
+    lastMessage: timestamp
+      ? {
+          body: chat.last_body || "",
+          type: chat.last_type || "chat",
+          timestamp: Math.floor(timestamp / 1000),
+          hasMedia: Boolean(chat.last_has_media),
+          _data: { caption: chat.last_media_caption || null },
+        }
+      : null,
+  };
+}
+
+function _cachedMessageToWweb(message) {
+  const ack = ["pending", "sent", "delivered", "read", "played"].indexOf(
+    message.ackStatus,
+  );
+  return {
+    id: { _serialized: message.id },
+    body: message.body || "",
+    fromMe: Boolean(message.fromMe),
+    timestamp: Math.floor((Number(message.timestamp) || 0) / 1000),
+    type: message.type || "chat",
+    hasMedia: Boolean(message.hasMedia),
+    ack: Math.max(0, ack),
+    _data: { caption: message.mediaInfo?.caption || null },
+  };
+}
+
+function _logCachedNotice() {
+  logger.info(
+    `Using saved local data (last sync: ${getLastSyncLabel()}). Use --refresh to sync now.`,
+  );
+}
+
 /**
  * REPL: delete <contact> <message-id> — confirms, then delete for everyone.
  */
@@ -190,19 +240,42 @@ export async function deleteMessageCommand(client, rl, contactQuery, messageId) 
 
 // ─── List Chats ────────────────────────────────────────────────────────────────
 export async function listChats(opts = {}) {
-  const client = await getOrCreateClient();
   const limit = Math.min(parseInt(opts.limit) || 20, 100);
+  let chats;
+  let offline = false;
+  const connectedClient =
+    getState() === "READY" && !opts.refresh ? getClient() : null;
 
-  let chats = await client.getChats({ limit, unread: !!opts.unread });
-  if (!chats.length && client.waitForSync) {
-    await client.waitForSync({ timeoutMs: 8_000 });
+  if (!connectedClient && !opts.refresh) {
+    const store = await createMessageStore();
+    try {
+      const stats = await store.stats();
+      if (stats.chats) {
+        const cached = await store.getRecentChats(limit, {
+          unread: !!opts.unread,
+        });
+        chats = cached.map(_cachedChatToWweb);
+        offline = true;
+      }
+    } finally {
+      await store.close();
+    }
+  }
+
+  if (!offline) {
+    const client = connectedClient || (await getOrCreateClient());
     chats = await client.getChats({ limit, unread: !!opts.unread });
+    if (client.waitForSync && (opts.refresh || !chats.length)) {
+      await client.waitForSync({ timeoutMs: opts.refresh ? 15_000 : 8_000 });
+      chats = await client.getChats({ limit, unread: !!opts.unread });
+    }
   }
 
   if (opts.json) {
     _emitJson(chats.map(_chatToListJson));
     return;
   }
+  if (offline) _logCachedNotice();
 
   if (!chats.length) {
     logger.info(opts.unread ? "No unread chats." : "No chats found.");
@@ -318,37 +391,62 @@ export async function sendMedia(contactQuery, filePath, caption, opts = {}) {
 // ─── Read Messages ─────────────────────────────────────────────────────────────
 /** Resolves `contactQuery` via resolveContact (phone, JID, contact name, or group chat name). */
 export async function readMessages(contactQuery, opts = {}) {
-  const client = await getOrCreateClient();
   const limit = Math.min(parseInt(opts.limit) || 30, 200);
   let chatId,
     contactName = contactQuery;
+  let messages;
+  let offline = false;
+  const connectedClient = getState() === "READY" ? getClient() : null;
 
-  try {
-    chatId = await resolveContact(client, contactQuery);
+  if (opts.noRead && !opts.refresh && !connectedClient) {
+    const store = await createMessageStore();
     try {
-      const c = await client.getContactById(chatId);
-      contactName = c.pushname || c.name || contactName;
-    } catch (_) {}
-  } catch (err) {
-    logger.error(`Cannot resolve contact: ${err.message}`);
-    return;
+      const cachedChat = await store.findChat(contactQuery);
+      if (cachedChat) {
+        chatId = cachedChat.chat_id;
+        contactName = cachedChat.name || cachedChat.subject || contactQuery;
+        messages = (await store.getMessages(chatId, limit)).map(
+          _cachedMessageToWweb,
+        );
+        offline = true;
+      }
+    } finally {
+      await store.close();
+    }
   }
 
-  let chat;
-  try {
-    chat = await client.getChatById(chatId);
-  } catch (err) {
-    logger.error(`Chat not found: ${err.message}`);
-    return;
-  }
-
-  const messages = await chat.fetchMessages({ limit });
-
-  if (!opts.noRead) {
+  if (!offline) {
+    const client = connectedClient || (await getOrCreateClient());
+    if (opts.refresh && client.waitForSync) {
+      await client.waitForSync({ timeoutMs: 15_000 });
+    }
     try {
-      await chat.sendSeen();
+      chatId = await resolveContact(client, contactQuery);
+      try {
+        const c = await client.getContactById(chatId);
+        contactName = c.pushname || c.name || contactName;
+      } catch (_) {}
     } catch (err) {
-      logger.debug(`sendSeen failed: ${err.message}`);
+      logger.error(`Cannot resolve contact: ${err.message}`);
+      return;
+    }
+
+    let chat;
+    try {
+      chat = await client.getChatById(chatId);
+    } catch (err) {
+      logger.error(`Chat not found: ${err.message}`);
+      return;
+    }
+
+    messages = await chat.fetchMessages({ limit });
+
+    if (!opts.noRead) {
+      try {
+        await chat.sendSeen();
+      } catch (err) {
+        logger.debug(`sendSeen failed: ${err.message}`);
+      }
     }
   }
 
@@ -365,6 +463,7 @@ export async function readMessages(contactQuery, opts = {}) {
     return;
   }
 
+  if (offline) _logCachedNotice();
   if (!messages.length) {
     logger.info("No messages in this chat.");
     return;

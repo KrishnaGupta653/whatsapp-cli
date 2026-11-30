@@ -79,6 +79,7 @@ These apply to **all** subcommands. You can place `--profile` / `-v` before or a
 |------|----------|-------------|
 | `--json` | `list`, `read`, `contacts`, `status` | Print a single JSON document/array on stdout (no ANSI); logs stay on stderr. |
 | `--no-read` | `read`, `chat` (and REPL `read` / `chat`) | Do not call `sendSeen()` — stealth viewing without read receipts. |
+| `--refresh` | `list`, `read`, `contacts`, `status` | Connect and wait for WhatsApp sync instead of relying on saved local data. |
 | `--dry-run` | `send`, `bot` | **`send`:** resolve the contact and validate the message, but do not send. **`bot`:** run rules and plugins but log `[DRY RUN]` instead of delivering (also applies to `safeSend` / `client.sendMessage`). |
 
 ---
@@ -108,6 +109,10 @@ wa read John --no-read          # History without read receipts
 wa send John "Hey!"             # One-shot send
 wa send John "Test" --dry-run   # Validate only
 wa list --unread                # Unread chats
+wa list                         # Use saved chats when available
+wa list --refresh               # Connect and sync before listing
+wa read "Family" --no-read      # Read saved messages without sending read receipts
+wa read "Family" --no-read --refresh # Refresh from WhatsApp first
 wa contacts --search ann        # Address book search
 wa contacts --json | jq .       # Scripting (see below)
 wa profiles                     # List known profiles
@@ -127,19 +132,19 @@ wa logout                       # Logout and clear session
 Launch with `wa`, `wa repl`, or `wa --profile <name> repl`.
 
 ```
-wa❯ list [--unread] [--limit n]
+wa❯ list [--unread] [--limit n] [--refresh]
 wa❯ chat <contact> [--no-read]
 wa❯ send <contact> <message>
 wa❯ sendfile <contact> <file> [caption]
-wa❯ read <contact> [--limit n] [--no-read]
+wa❯ read <contact> [--limit n] [--no-read] [--refresh]
 wa❯ delete <contact> <message-id>   # Revoke your message for everyone (~60h limit; id from read output)
-wa❯ contacts [--search <q>] [--limit n]
+wa❯ contacts [--search <q>] [--limit n] [--refresh]
 wa❯ watch [--groups] [--filter keyword]
 wa❯ bot [--config path] [--hot-reload] [--dry-run]
 wa❯ schedule <contact> <minutes> <message>
 wa❯ scheduled
 wa❯ cancel <task-id>
-wa❯ status
+wa❯ status [--refresh]
 wa❯ logout [-f]
 wa❯ clear
 wa❯ help
@@ -152,16 +157,16 @@ wa❯ exit
 
 | Command | Purpose |
 |---------|---------|
-| `wa list` | Recent chats (`--limit`, `--unread`, `--json`) |
-| `wa read <contact>` | History (`--limit`, `--no-read`, `--json`) |
+| `wa list` | Recent saved chats, or live after `--refresh` (`--limit`, `--unread`, `--json`) |
+| `wa read <contact>` | History (`--limit`, `--no-read`, `--refresh`, `--json`) |
 | `wa send <contact> <msg>` | Send text (`--quiet`, `--dry-run`) |
 | `wa sendfile <contact> <file> [caption]` | Send media |
-| `wa contacts` | Address book (`--search`, `--limit`, `--json`) |
+| `wa contacts` | Saved address book, or live after `--refresh` (`--search`, `--limit`, `--json`) |
 | `wa profiles` | List profiles and last-connected hints |
 | `wa chat <contact>` | Live chat (`--name`, `--history`, `--no-read`) |
 | `wa watch` | Global stream (`--groups`, `--filter`) |
 | `wa bot` | Bot engine (`--config`, `--hot-reload`, `--dry-run`) |
-| `wa status` | Connection / session (`--json`) |
+| `wa status` | Connection / session (`--refresh`, `--json`) |
 | `wa logout` | End session (`-f` / `--force`) |
 
 ---
@@ -213,6 +218,12 @@ wa status --json | jq '{state, profile}'
 
 Errors and progress still go to **stderr**; only the JSON payload uses **stdout**.
 
+`list` and `contacts` use saved data when available. `read` can also read saved
+messages with `--no-read`; the default `read` still connects so it can send a
+read receipt. Add `--refresh` to any of these commands to explicitly connect and
+sync first. Human-readable offline results show the last successful sync time;
+the existing JSON output shapes remain unchanged.
+
 ---
 
 ## Multi-account
@@ -222,6 +233,13 @@ Each **profile** keeps its own WhatsApp LocalAuth folder and data directory:
 - Auth: `.wwebjs_auth/<profile>/`
 - Data: `data/<profile>/` (messages, scheduled tasks, media, session meta)
 - Logs: `logs/wa-cli-<profile>.log`
+
+The local SQLite store keeps chat/contact snapshots and recent message history
+for offline reads (up to 2,000 messages per chat). Before the first schema
+migration, an existing `messages.db` is copied to a uniquely named
+`messages.db.backup.*` file; the migration is additive and preserves existing
+message rows. If the optional SQLite driver is unavailable, the CLI warns and
+uses the legacy-compatible JSON message file plus separate chat/contact files.
 
 ```bash
 # First-time login for a second account

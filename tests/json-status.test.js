@@ -17,11 +17,15 @@ vi.mock("../src/storage/messages.js", () => ({
 }));
 
 vi.mock("../src/core/client.js", () => ({
+  getOrCreateClient: vi.fn(async () => ({
+    waitForSync: vi.fn(async () => true),
+  })),
   getState: () => "READY",
   getClient: () => null,
 }));
 
 import { showStatus } from "../src/commands/status.js";
+import { getOrCreateClient } from "../src/core/client.js";
 
 describe("showStatus --json", () => {
   afterEach(() => {
@@ -44,5 +48,23 @@ describe("showStatus --json", () => {
     expect(obj.authenticatedAt).toBe(1700000000000);
     expect(typeof obj.uptime).toBe("number");
     expect(obj.uptime).toBeGreaterThanOrEqual(0);
+  });
+
+  it("refreshes before reporting while preserving the JSON response shape", async () => {
+    const chunks = [];
+    const spy = vi.spyOn(process.stdout, "write").mockImplementation((c) => {
+      chunks.push(String(c));
+      return true;
+    });
+    await showStatus({ json: true, refresh: true });
+    spy.mockRestore();
+    const obj = JSON.parse(chunks.join(""));
+    expect(getOrCreateClient).toHaveBeenCalledOnce();
+    expect(Object.keys(obj).sort()).toEqual([
+      "authenticatedAt",
+      "profile",
+      "state",
+      "uptime",
+    ]);
   });
 });

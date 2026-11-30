@@ -10,6 +10,13 @@ import path from 'path';
 import fs from 'fs';
 import { setProfileFromEnv } from '../src/core/paths.js';
 
+// Suppress noisy console.info from libsignal (Signal encryption internals)
+const _origConsoleInfo = console.info;
+console.info = (...args) => {
+  if (typeof args[0] === 'string' && args[0].startsWith('Closing session')) return;
+  _origConsoleInfo(...args);
+};
+
 /** NO_COLOR + CLI flags — checked after dotenv so .env can set NO_COLOR. */
 function shouldDisableAnsi() {
   const nc = process.env.NO_COLOR;
@@ -34,6 +41,22 @@ if (shouldDisableAnsi()) chalk.level = 0;
 function enableJsonCliMode() {
   process.env.WA_CLI_JSON = '1';
   chalk.level = 0;
+}
+
+async function _flushAndExit(code) {
+  try {
+    const { destroyClient } = await import('../src/core/client.js');
+    await destroyClient();
+  } catch (err) {
+    console.error(`Shutdown warning: ${err.message}`);
+  }
+  try {
+    const { SessionStore } = await import('../src/storage/session.js');
+    await SessionStore.flush();
+  } catch (err) {
+    console.error(`Session metadata flush failed: ${err.message}`);
+  }
+  process.exit(code);
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -90,7 +113,7 @@ program.command('repl')
       await startREPL(opts);
     } catch (err) {
       console.error(`REPL error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -110,7 +133,7 @@ program.command('chat <contact>')
       });
     } catch (err) {
       console.error(`Chat error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -119,16 +142,17 @@ program.command('list')
   .description('List recent chats')
   .option('-l, --limit <n>', 'Number of chats', '20')
   .option('--unread',        'Unread only')
+  .option('--refresh',       'Connect and sync before listing cached chats')
   .option('--json',          'Print JSON array to stdout (no ANSI)')
   .action(async (opts) => {
     try {
       if (opts.json) enableJsonCliMode();
       const { listChats } = await import('../src/commands/messaging.js');
       await listChats(opts);
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`List error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -141,10 +165,10 @@ program.command('send <contact> <message>')
     try {
       const { sendMessage } = await import('../src/commands/messaging.js');
       await sendMessage(contact, message, opts);
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`Send error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -155,10 +179,10 @@ program.command('sendfile <contact> <file> [caption]')
     try {
       const { sendMedia } = await import('../src/commands/messaging.js');
       await sendMedia(contact, file, caption);
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`Send file error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -167,6 +191,7 @@ program.command('read <contact>')
   .description('Read message history with a contact')
   .option('-l, --limit <n>', 'Messages to show', '30')
   .option('--no-read', 'Do not mark chat as read (no read receipts)')
+  .option('--refresh', 'Connect and sync before reading cached messages')
   .option('--json', 'Print JSON array to stdout (no ANSI)')
   .action(async (contact, opts) => {
     try {
@@ -176,11 +201,12 @@ program.command('read <contact>')
         limit: opts.limit,
         noRead: opts.read === false,
         json: opts.json,
+        refresh: opts.refresh,
       });
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`Read error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -191,10 +217,10 @@ program.command('profiles')
     try {
       const { listProfiles } = await import('../src/commands/profiles.js');
       await listProfiles();
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`Profiles error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -203,6 +229,7 @@ program.command('contacts')
   .description('List or search address-book contacts')
   .option('-s, --search <query>', 'Case-insensitive substring on name or number')
   .option('-l, --limit <n>', 'Max contacts to show', '30')
+  .option('--refresh', 'Connect and sync before listing cached contacts')
   .option('--json', 'Print JSON array to stdout (no ANSI)')
   .action(async (opts) => {
     try {
@@ -213,11 +240,12 @@ program.command('contacts')
         limit: opts.limit,
         noAnsi: chalk.level === 0,
         json: opts.json,
+        refresh: opts.refresh,
       });
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`Contacts error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -232,7 +260,7 @@ program.command('watch')
       await watchMessages(opts);
     } catch (err) {
       console.error(`Watch error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -248,23 +276,24 @@ program.command('bot')
       await startBot(opts);
     } catch (err) {
       console.error(`Bot error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
 // ─── STATUS ────────────────────────────────────────────────────────────────────
 program.command('status')
   .description('Show connection status and session info')
+  .option('--refresh', 'Connect and wait for WhatsApp sync before reporting')
   .option('--json', 'Print JSON object to stdout (no ANSI)')
   .action(async (opts) => {
     try {
       if (opts.json) enableJsonCliMode();
       const { showStatus } = await import('../src/commands/status.js');
       await showStatus(opts);
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`Status error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 
@@ -276,10 +305,10 @@ program.command('logout')
     try {
       const { logout } = await import('../src/commands/status.js');
       await logout(opts);
-      process.exit(0);
+      await _flushAndExit(0);
     } catch (err) {
       console.error(`Logout error: ${err.message}`);
-      process.exit(1);
+      await _flushAndExit(1);
     }
   });
 

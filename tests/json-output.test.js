@@ -16,6 +16,24 @@ const getChats = vi.fn(async () => [
 ]);
 
 vi.mock("../src/core/client.js", () => ({
+  getClient: vi.fn(() => ({
+    getChats,
+    getContacts: vi.fn(async () => [
+      {
+        pushname: "Ann",
+        number: "15550001111",
+        id: { _serialized: "15550001111@c.us" },
+        isBusiness: false,
+        isGroup: false,
+      },
+    ]),
+    getContactById: vi.fn(async () => ({})),
+    getChatById: vi.fn(async () => ({
+      fetchMessages,
+      sendSeen,
+    })),
+  })),
+  getState: vi.fn(() => "READY"),
   getOrCreateClient: vi.fn(async () => ({
     getChats,
     getContacts: vi.fn(async () => [

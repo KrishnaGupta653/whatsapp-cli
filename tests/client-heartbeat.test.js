@@ -126,13 +126,30 @@ vi.mock("../src/core/paths.js", () => ({
   ensureAuthDir: () => testPaths.ensureAuthDir(),
   ensureDataDir: () => testPaths.ensureDataDir(),
   getAuthDir: () => testPaths.authDir,
+  getDataDir: () => testPaths.dataDir,
   getClientLockPath: () => testPaths.lockPath,
   getLogFilePath: () => testPaths.logPath,
   ensureLogDir: () => {},
 }));
 
 vi.mock("../src/storage/session.js", () => ({
-  SessionStore: { save: vi.fn() },
+  SessionStore: { save: vi.fn(), flush: vi.fn(async () => {}) },
+}));
+
+vi.mock("../src/storage/messages.js", () => ({
+  createMessageStore: vi.fn(async () => ({
+    getRecentChats: async () => [],
+    getContacts: async () => [],
+    getMessages: async () => [],
+    getMessagesBefore: async () => [],
+    getRawMessage: async () => null,
+    enqueueMessage: vi.fn(),
+    enqueueChat: vi.fn(),
+    enqueueContact: vi.fn(),
+    enqueueDeleteChat: vi.fn(),
+    enqueueDeleteMessage: vi.fn(),
+    close: async () => {},
+  })),
 }));
 
 vi.mock("qrcode-terminal", () => ({
@@ -196,6 +213,14 @@ vi.mock("@whiskeysockets/baileys", () => ({
   },
   WAMessageStubType: { REVOKE: 1 },
   WAMessageStatus: { PENDING: 0 },
+  proto: {
+    WebMessageInfo: {
+      encode: (message) => ({
+        finish: () => Buffer.from(JSON.stringify(message)),
+      }),
+      decode: (raw) => JSON.parse(Buffer.from(raw).toString()),
+    },
+  },
   extractMessageContent: (message) => message,
   getContentType: (message) => Object.keys(message || {})[0],
   downloadMediaMessage: vi.fn(),

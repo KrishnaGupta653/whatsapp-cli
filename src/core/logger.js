@@ -61,8 +61,14 @@ function _write(level, msg) {
 }
 
 let _silent = false;
-let _debugMode = Boolean(process.env.WA_DEBUG);
-let _verboseMode = Boolean(process.env.WA_VERBOSE);
+function _isEnabled(value) {
+  if (typeof value === 'boolean') return value;
+  return typeof value === 'string' &&
+    !['', '0', 'false', 'no', 'off'].includes(value.trim().toLowerCase());
+}
+
+let _debugMode = _isEnabled(process.env.WA_DEBUG);
+let _verboseMode = _isEnabled(process.env.WA_VERBOSE);
 
 function _jsonCliOutput() {
   return process.env.WA_CLI_JSON === '1';
@@ -72,10 +78,10 @@ export function setSilent(val) {
   _silent = val;
 }
 export function setDebug(val) {
-  _debugMode = val;
+  _debugMode = _isEnabled(val);
 }
 export function setVerbose(val) {
-  _verboseMode = val;
+  _verboseMode = _isEnabled(val);
 }
 export function isDebug() {
   return _debugMode;

@@ -67,17 +67,17 @@ ${chalk.green("╚════════════════════�
 
 const HELP = `
 ${chalk.bold("  ─── Messaging ───")}
-  ${chalk.cyan("list")} ${chalk.gray("[--unread] [--limit n]")}          List recent chats
+  ${chalk.cyan("list")} ${chalk.gray("[--unread] [--limit n] [--refresh]")}  List recent chats
   ${chalk.cyan("chat")} ${chalk.gray("<contact> [--no-read]")}              Open live chat (real-time)
   ${chalk.cyan("send")} ${chalk.gray("<contact> <message>")}              Send a message
   ${chalk.cyan("sendfile")} ${chalk.gray("<contact> <file> [caption]")}   Send media/document
-  ${chalk.cyan("read")} ${chalk.gray("<contact> [--limit n] [--no-read]")}  Read message history (shows message ids)
+  ${chalk.cyan("read")} ${chalk.gray("<contact> [--limit n] [--no-read] [--refresh]")}  Read message history (shows message ids)
   ${chalk.cyan("delete")} ${chalk.gray("<contact> <message-id>")}        Delete for everyone (from read id)
-  ${chalk.cyan("contacts")} ${chalk.gray("[--search <q>] [--limit n]")}   List / search contacts
+  ${chalk.cyan("contacts")} ${chalk.gray("[--search <q>] [--limit n] [--refresh]")}   List / search contacts
 
 ${chalk.bold("  ─── Monitoring ───")}
   ${chalk.cyan("watch")} ${chalk.gray("[--groups] [--filter <kw>]")}      Stream all messages live
-  ${chalk.cyan("status")}                                   Connection & session info
+  ${chalk.cyan("status")} ${chalk.gray("[--refresh]")}                     Connection & session info
 
 ${chalk.bold("  ─── Automation ───")}
   ${chalk.cyan("bot")} ${chalk.gray("[--config path] [--hot-reload] [--dry-run]")}    Start bot engine
@@ -220,7 +220,7 @@ async function _dispatch(input, client, rl, setActive) {
     case "list": {
       const limit = _flag(rest, "--limit", "20");
       const unread = rest.includes("--unread");
-      await listChats({ limit, unread });
+      await listChats({ limit, unread, refresh: rest.includes("--refresh") });
       break;
     }
 
@@ -273,14 +273,18 @@ async function _dispatch(input, client, rl, setActive) {
 
     case "read": {
       const readNoRead = rest.includes("--no-read");
-      const readArgs = rest.filter((t) => t !== "--no-read");
+      const readRefresh = rest.includes("--refresh");
+      const readArgs = rest.filter(
+        (t) => t !== "--no-read" && t !== "--refresh",
+      );
       if (!readArgs[0]) {
-        logger.warn("Usage: read <contact> [--limit n] [--no-read]");
+        logger.warn("Usage: read <contact> [--limit n] [--no-read] [--refresh]");
         break;
       }
       await readMessages(readArgs[0], {
         limit: _flag(readArgs, "--limit", "30"),
         noRead: readNoRead,
+        refresh: readRefresh,
       });
       break;
     }
@@ -299,7 +303,12 @@ async function _dispatch(input, client, rl, setActive) {
     case "contacts": {
       const search = _searchQuery(rest);
       const limit = normalizeContactsLimit(_flag(rest, "--limit", "30"));
-      await listContacts({ search, limit, noAnsi: chalk.level === 0 });
+      await listContacts({
+        search,
+        limit,
+        noAnsi: chalk.level === 0,
+        refresh: rest.includes("--refresh"),
+      });
       break;
     }
 
@@ -331,7 +340,7 @@ async function _dispatch(input, client, rl, setActive) {
     }
 
     case "status":
-      await showStatus();
+      await showStatus({ refresh: rest.includes("--refresh") });
       break;
 
     case "logout": {
@@ -482,10 +491,11 @@ const CMDS = [
 
 // Command flags for context-aware completion
 const CMD_FLAGS = {
-  list: ["--limit", "--unread"],
+  list: ["--limit", "--unread", "--refresh"],
   chat: ["--name", "--history", "--no-read"],
-  read: ["--limit", "--no-read"],
-  contacts: ["--search", "--limit"],
+  read: ["--limit", "--no-read", "--refresh"],
+  contacts: ["--search", "--limit", "--refresh"],
+  status: ["--refresh"],
   watch: ["--groups", "--filter"],
   bot: ["--config", "--hot-reload"],
   logout: ["--force"],

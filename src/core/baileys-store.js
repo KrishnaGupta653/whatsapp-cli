@@ -4,7 +4,11 @@
 
 import { getChatId } from "@whiskeysockets/baileys";
 import { jidNormalizedUser } from "@whiskeysockets/baileys";
-import { serializeMessageKey } from "./baileys-compat.js";
+import {
+  baileysToEnriched,
+  serializeMessageKey,
+} from "./baileys-compat.js";
+import { logger } from "./logger.js";
 
 const MAX_MESSAGES_PER_CHAT = 500;
 const MAX_MESSAGES = 50_000;
@@ -42,6 +46,53 @@ export class BaileysDataStore {
   _syncWaiters = [];
   /** Track if we got ANY sync event (not just messaging-history) */
   _anySyncReceived = false;
+
+  constructor({ persistence = null, encodeRawMessage = null } = {}) {
+    this.persistence = persistence;
+    this.encodeRawMessage = encodeRawMessage;
+  }
+
+  _persistMessage(message) {
+    if (!this.persistence) return;
+    try {
+      const enriched = baileysToEnriched(message);
+      let rawMessage = null;
+      try {
+        rawMessage = this.encodeRawMessage?.(message) || null;
+      } catch (err) {
+        logger.debug(`Raw message encoding failed: ${err.message}`);
+      }
+      this.persistence.enqueueMessage({ ...enriched, rawMessage });
+    } catch (err) {
+      logger.error(`Message persistence preparation failed: ${err.message}`);
+    }
+  }
+
+  _upsertChat(chat, persist = true) {
+    const id = this.normalizeJid(chat?.id);
+    if (!id) return null;
+    const next = { ...this.chats.get(id), ...chat, id };
+    this.chats.set(id, next);
+    if (persist) this.persistence?.enqueueChat(next);
+    return next;
+  }
+
+  _upsertContact(contact, persist = true) {
+    const id = this.normalizeJid(contact?.id);
+    if (!id) return null;
+    const phoneJid = contact.phoneJid || this.getPhoneJidForLid(id);
+    const next = { ...this.contacts.get(id), ...contact, id };
+    if (phoneJid) next.phoneJid = phoneJid;
+    this.contacts.set(id, next);
+    if (persist) this.persistence?.enqueueContact(next);
+    return next;
+  }
+
+  hydrate({ chats = [], contacts = [], messages = [] } = {}) {
+    for (const chat of chats) this._upsertChat(chat, false);
+    for (const contact of contacts) this._upsertContact(contact, false);
+    for (const message of messages) this.indexMessage(message, { persist: false });
+  }
 
   /**
    * Returns a promise that resolves once the first `messaging-history.set`
@@ -94,7 +145,7 @@ export class BaileysDataStore {
   }
 
   /** @param {import('@whiskeysockets/baileys').WAMessage} m */
-  indexMessage(m) {
+  indexMessage(m, { persist = true } = {}) {
     if (!m?.key) return;
     const id = serializeMessageKey(m.key);
     if (!id) return;
@@ -115,15 +166,20 @@ export class BaileysDataStore {
       this._insertIntoChatIndex(entry);
       if (chatId !== "status@broadcast") {
         const chat = this.chats.get(chatId) || { id: chatId };
-        this.chats.set(chatId, {
+        const nextChat = {
           ...chat,
           id: chatId,
           conversationTimestamp: Math.max(
             Number(chat.conversationTimestamp || 0),
             entry.timestamp,
           ),
-        });
+        };
+        this.chats.set(chatId, nextChat);
+        if (persist) this.persistence?.enqueueChat(nextChat);
       }
+    }
+    if (persist && chatId && chatId !== "status@broadcast") {
+      this._persistMessage(m);
     }
     this._pushEvictionEntry(entry);
 
@@ -237,6 +293,7 @@ export class BaileysDataStore {
       for (const k of update.keys) {
         const id = serializeMessageKey(k);
         this._removeMessage(id);
+        if (id) this.persistence?.enqueueDeleteMessage(id);
       }
       this._compactEvictionHeap();
     }
@@ -252,16 +309,10 @@ export class BaileysDataStore {
 
     on("messaging-history.set", ({ chats, contacts, messages }) => {
       if (chats) {
-        for (const c of chats) {
-          const id = this.normalizeJid(c.id);
-          if (id) this.chats.set(id, { ...this.chats.get(id), ...c, id });
-        }
+        for (const c of chats) this._upsertChat(c);
       }
       if (contacts) {
-        for (const c of contacts) {
-          const id = this.normalizeJid(c.id);
-          if (id) this.contacts.set(id, { ...this.contacts.get(id), ...c, id });
-        }
+        for (const c of contacts) this._upsertContact(c);
       }
       if (messages) {
         for (const m of messages) this.indexMessage(m);
@@ -280,10 +331,7 @@ export class BaileysDataStore {
     });
 
     on("chats.set", (chats) => {
-      for (const c of chats) {
-        const id = this.normalizeJid(c.id);
-        if (id) this.chats.set(id, { ...this.chats.get(id), ...c, id });
-      }
+      for (const c of chats) this._upsertChat(c);
       if (chats.length) {
         this._anySyncReceived = true;
         this._onInitialSync();
@@ -291,10 +339,7 @@ export class BaileysDataStore {
     });
 
     on("contacts.set", (contacts) => {
-      for (const c of contacts) {
-        const id = this.normalizeJid(c.id);
-        if (id) this.contacts.set(id, { ...this.contacts.get(id), ...c, id });
-      }
+      for (const c of contacts) this._upsertContact(c);
       if (contacts.length) {
         this._anySyncReceived = true;
         this._onInitialSync();
@@ -302,20 +347,12 @@ export class BaileysDataStore {
     });
 
     on("chats.upsert", (list) => {
-      for (const c of list) {
-        const id = this.normalizeJid(c.id);
-        if (!id) continue;
-        const prev = this.chats.get(id) || {};
-        this.chats.set(id, { ...prev, ...c, id });
-      }
+      for (const c of list) this._upsertChat(c);
     });
 
     on("chats.update", (list) => {
       for (const patch of list) {
-        const id = this.normalizeJid(patch.id);
-        if (!id) continue;
-        const prev = this.chats.get(id) || { id };
-        this.chats.set(id, { ...prev, ...patch, id });
+        this._upsertChat(patch);
       }
     });
 
@@ -324,6 +361,7 @@ export class BaileysDataStore {
         const j = this.normalizeJid(id);
         if (!j) continue;
         this.chats.delete(j);
+        this.persistence?.enqueueDeleteChat(j);
         for (const entry of [...(this._messagesByChat.get(j) || [])]) {
           this._removeMessage(entry.id);
         }
@@ -332,18 +370,12 @@ export class BaileysDataStore {
     });
 
     on("contacts.upsert", (list) => {
-      for (const c of list) {
-        const id = this.normalizeJid(c.id);
-        if (id) this.contacts.set(id, { ...this.contacts.get(id), ...c, id });
-      }
+      for (const c of list) this._upsertContact(c);
     });
 
     on("contacts.update", (list) => {
       for (const patch of list) {
-        const id = this.normalizeJid(patch.id);
-        if (!id) continue;
-        const prev = this.contacts.get(id) || { id };
-        this.contacts.set(id, { ...prev, ...patch, id });
+        this._upsertContact(patch);
       }
     });
 
@@ -369,6 +401,8 @@ export class BaileysDataStore {
       const normalizedPn = this.normalizeJid(pn);
       if (normalizedLid && normalizedPn) {
         this.lidToPn.set(normalizedLid, normalizedPn);
+        const contact = this.contacts.get(normalizedLid);
+        if (contact) this._upsertContact({ ...contact, phoneJid: normalizedPn });
       }
     });
 

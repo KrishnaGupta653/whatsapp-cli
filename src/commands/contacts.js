@@ -4,9 +4,11 @@
 
 import chalk from "chalk";
 import { Chalk } from "chalk";
-import { getOrCreateClient } from "../core/client.js";
+import { getClient, getOrCreateClient, getState } from "../core/client.js";
 import { logger } from "../core/logger.js";
 import { pad, termWidth, truncate } from "../core/terminal.js";
+import { createMessageStore } from "../storage/messages.js";
+import { getLastSyncLabel } from "../storage/session.js";
 
 const plain = new Chalk({ level: 0 });
 
@@ -56,12 +58,45 @@ function _emitJson(value) {
 }
 
 export async function listContacts(opts = {}) {
-  const client = await getOrCreateClient();
   const limit = normalizeContactsLimit(opts.limit);
   const search = opts.search != null ? String(opts.search).trim() : "";
   const c = opts.noAnsi ? plain : chalk;
 
-  let rows = (await client.getContacts()).filter(isListableContact);
+  let contacts;
+  let offline = false;
+  const connectedClient =
+    getState() === "READY" && !opts.refresh ? getClient() : null;
+  if (!connectedClient && !opts.refresh) {
+    const store = await createMessageStore();
+    try {
+      if ((await store.stats()).contacts) {
+        contacts = await store.getContacts();
+        contacts = contacts.map((contact) => {
+          const jid = String(contact.id || "");
+          const numberJid = String(contact.phoneJid || jid);
+          const number = numberJid.split("@")[0].replace(/\D/g, "");
+          return {
+            ...contact,
+            id: { _serialized: jid },
+            pushname: contact.notify || contact.verifiedName || null,
+            number,
+          };
+        });
+        offline = true;
+      }
+    } finally {
+      await store.close();
+    }
+  }
+  if (!offline) {
+    const client = connectedClient || (await getOrCreateClient());
+    if (opts.refresh && client.waitForSync) {
+      await client.waitForSync({ timeoutMs: 15_000 });
+    }
+    contacts = await client.getContacts();
+  }
+
+  let rows = contacts.filter(isListableContact);
   if (search) rows = rows.filter((x) => contactMatchesSearch(x, search));
 
   rows.sort((a, b) =>
@@ -83,6 +118,11 @@ export async function listContacts(opts = {}) {
     return;
   }
 
+  if (offline) {
+    logger.info(
+      `Using saved local contacts (last sync: ${getLastSyncLabel()}). Use --refresh to sync now.`,
+    );
+  }
   if (!rows.length) {
     logger.info("No contacts found.");
     return;

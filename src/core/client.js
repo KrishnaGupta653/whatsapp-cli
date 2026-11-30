@@ -8,6 +8,7 @@ import makeWASocket, {
   downloadMediaMessage,
   isJidGroup,
   jidDecode,
+  proto,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import { Boom } from "@hapi/boom";
@@ -19,6 +20,7 @@ import { isDebug, isVerbose, logger } from "./logger.js";
 import { bus, EV } from "./events.js";
 import { canSend } from "./ratelimit.js";
 import { SessionStore } from "../storage/session.js";
+import { createMessageStore } from "../storage/messages.js";
 import {
   ensureAuthDir,
   ensureDataDir,
@@ -37,6 +39,7 @@ import {
 // ─── Singleton ───────────────────────────────────────────────────────────────
 let _sock = null;
 let _store = null;
+let _messageStore = null;
 let _saveCreds = null;
 let _facade = null;
 let _state = "DISCONNECTED";
@@ -270,6 +273,53 @@ function _buildLastWwebMessage(store, chatJid) {
   return baileysToWwebMessage(last);
 }
 
+function _storedMessageToWweb(message) {
+  const ackLabels = ["pending", "sent", "delivered", "read", "played"];
+  return {
+    id: { _serialized: message.id },
+    body: message.body || "",
+    fromMe: Boolean(message.fromMe),
+    timestamp: Math.floor((Number(message.timestamp) || 0) / 1000),
+    type: message.type || "chat",
+    hasMedia: Boolean(message.hasMedia),
+    ack: Math.max(0, ackLabels.indexOf(message.ackStatus)),
+    _data: { caption: message.mediaInfo?.caption || null },
+  };
+}
+
+function _decodeStoredMessage(raw, store) {
+  try {
+    const message = proto.WebMessageInfo.decode(raw);
+    if (message?.key) store.indexMessage(message, { persist: false });
+    return message?.key ? message : null;
+  } catch (err) {
+    logger.debug(`Cached message decode failed: ${err.message}`);
+    return null;
+  }
+}
+
+async function _loadStoredRows(store, chatId, beforeId, limit) {
+  if (!_messageStore) return [];
+  const rows = beforeId
+    ? await _messageStore.getMessagesBefore(chatId, beforeId, limit)
+    : await _messageStore.getMessages(chatId, limit);
+  const loaded = [];
+  for (const row of rows) {
+    const raw = await _messageStore.getRawMessage(row.id);
+    const message = raw ? _decodeStoredMessage(raw, store) : null;
+    loaded.push({ row, message });
+  }
+  return loaded;
+}
+
+async function _lookupMessage(store, serialized) {
+  const inMemory = store.getMessageBySerializedId(serialized);
+  if (inMemory) return inMemory;
+  if (!_messageStore) return null;
+  const raw = await _messageStore.getRawMessage(serialized);
+  return raw ? _decodeStoredMessage(raw, store) : null;
+}
+
 function _buildWwebChat(store, chat) {
   const jid = store.normalizeJid(chat.id);
   const isGroup = isJidGroup(jid);
@@ -406,28 +456,36 @@ function _buildFacade(sock, store) {
       return {
         id: { _serialized: j },
         async fetchMessages({ limit = 25, before: beforeMsg } = {}) {
-          if (beforeMsg?.id?._serialized) {
-            const older = store.getMessagesBefore(
-              j,
-              beforeMsg.id._serialized,
-              Math.min(limit, 200),
-            );
-            return older.map((m) => {
-              const wm = baileysToWwebMessage(m);
-              wm.raw = m;
-              wm._baileysRef = m;
-              wm.downloadMedia = () => _downloadMediaForWm(wm, m, sock);
-              return wm;
-            });
+          const count = Math.max(0, Math.min(Number(limit) || 25, 200));
+          if (!count) return [];
+          const beforeId = beforeMsg?.id?._serialized || null;
+          const cachedRows = await _loadStoredRows(store, j, beforeId, count);
+          const messages = beforeId
+            ? store.getMessagesBefore(j, beforeId, count)
+            : store.getMessagesForChat(j, count);
+          const byId = new Map(
+            messages.map((message) => [
+              serializeMessageKey(message.key),
+              { message, row: null },
+            ]),
+          );
+          for (const cached of cachedRows) {
+            if (!byId.has(cached.row.id)) {
+              byId.set(cached.row.id, cached);
+            }
           }
-          const msgs = store.getMessagesForChat(j, Math.min(limit, 200));
-          return msgs.map((m) => {
-            const wm = baileysToWwebMessage(m);
-            wm.raw = m;
-            wm._baileysRef = m;
-            wm.downloadMedia = () => _downloadMediaForWm(wm, m, sock);
-            return wm;
-          });
+          return [...byId.values()]
+            .map(({ message, row }) => {
+              if (!message) return _storedMessageToWweb(row);
+              const wm = baileysToWwebMessage(message);
+              wm.raw = message;
+              wm._baileysRef = message;
+              wm.downloadMedia = () =>
+                _downloadMediaForWm(wm, message, sock);
+              return wm;
+            })
+            .sort((a, b) => a.timestamp - b.timestamp)
+            .slice(-count);
         },
         async sendSeen() {
           const recent = store.getMessagesForChat(j, 40);
@@ -441,7 +499,7 @@ function _buildFacade(sock, store) {
     },
 
     async getMessageById(serialized) {
-      const wa = store.getMessageBySerializedId(serialized);
+      const wa = await _lookupMessage(store, serialized);
       if (!wa) return null;
       const wm = baileysToWwebMessage(wa);
       wm.raw = wa;
@@ -456,7 +514,7 @@ function _buildFacade(sock, store) {
       delete sendOpts.quotedMessageId;
       if (opts.quotedMessageId) {
         const qid = opts.quotedMessageId;
-        const qwa = store.getMessageBySerializedId(qid);
+        const qwa = await _lookupMessage(store, qid);
         if (qwa) sendOpts.quoted = qwa;
       }
       const payload = _mapSendPayload(content);
@@ -472,7 +530,7 @@ function _buildFacade(sock, store) {
       if (!forEveryone) {
         throw new Error("Unsend for me is not supported in this build");
       }
-      const wa = store.getMessageBySerializedId(msgId);
+      const wa = await _lookupMessage(store, msgId);
       const key = wa?.key || parseSerializedMessageKey(msgId);
       if (!key?.remoteJid || !key.id) {
         throw new Error("Invalid message id");
@@ -574,6 +632,8 @@ async function _startSocket() {
   _state = "CONNECTING";
   logger.info("Connecting (Baileys)…");
 
+  if (!_messageStore) _messageStore = await createMessageStore();
+
   ensureAuthDir();
   const authDir = getAuthDir();
   const { state, saveCreds } = await useMultiFileAuthState(authDir);
@@ -586,7 +646,30 @@ async function _startSocket() {
     level: isDebug() || isVerbose() ? "debug" : "silent",
   });
 
-  const store = new BaileysDataStore();
+  const store = new BaileysDataStore({
+    persistence: _messageStore,
+    encodeRawMessage: (message) =>
+      Buffer.from(proto.WebMessageInfo.encode(message).finish()),
+  });
+  const cachedChats = await _messageStore.getRecentChats(100);
+  const cachedContacts = await _messageStore.getContacts(2000);
+  store.hydrate({
+    chats: cachedChats.map((chat) => ({
+      id: chat.chat_id,
+      name: chat.name,
+      subject: chat.subject,
+      unreadCount: chat.unread_count,
+      conversationTimestamp: chat.conversation_timestamp,
+      isMuted: chat.is_muted,
+    })),
+    contacts: cachedContacts,
+  });
+  for (const chat of cachedChats.slice(0, 50)) {
+    const [cachedMessage] = await _messageStore.getMessages(chat.chat_id, 1);
+    if (!cachedMessage) continue;
+    const raw = await _messageStore.getRawMessage(cachedMessage.id);
+    if (raw) _decodeStoredMessage(raw, store);
+  }
 
   const sock = makeWASocket({
     auth: state,
@@ -599,7 +682,7 @@ async function _startSocket() {
     generateHighQualityLinkPreview: false,
     logger: baileysLogger,
     getMessage: async (key) => {
-      const m = store.getMessageBySerializedId(serializeMessageKey(key));
+      const m = await _lookupMessage(store, serializeMessageKey(key));
       return m?.message || undefined;
     },
   });
@@ -646,6 +729,7 @@ async function _startSocket() {
     }
     if (update.receivedPendingNotifications) {
       _resolveSyncWaiters(true);
+      SessionStore.save({ lastSyncedAt: Date.now() });
     }
     if (connection === "close") {
       _stopHeartbeat();
@@ -821,6 +905,12 @@ async function _destroySocketOnly() {
   _resolveSyncWaiters(false);
 }
 
+async function _closeMessageStore() {
+  const messageStore = _messageStore;
+  _messageStore = null;
+  if (messageStore) await messageStore.close();
+}
+
 export async function getOrCreateClient(opts = {}) {
   _heartbeatEnabled = opts.heartbeat !== false;
   if (_facade && _state === "READY") return _facade;
@@ -839,6 +929,11 @@ export async function getOrCreateClient(opts = {}) {
     } catch (err) {
       _state = "DISCONNECTED";
       if (_sock) await _destroySocketOnly();
+      try {
+        await _closeMessageStore();
+      } catch (storageError) {
+        logger.error(`Could not flush local message storage: ${storageError.message}`);
+      }
       _releaseClientLock();
       throw err;
     }
@@ -1069,7 +1164,21 @@ export async function destroyClient() {
   _saveCreds = null;
   _state = "DISCONNECTED";
   _reconnectAttempts = 0;
+  let storageError = null;
+  try {
+    await _closeMessageStore();
+  } catch (err) {
+    storageError = err;
+    logger.error(`Could not flush local message storage: ${err.message}`);
+  }
+  try {
+    await SessionStore.flush();
+  } catch (err) {
+    storageError ||= err;
+    logger.error(`Could not flush session metadata: ${err.message}`);
+  }
   _releaseClientLock();
+  if (storageError) throw storageError;
 }
 
 function _sleep(ms) {

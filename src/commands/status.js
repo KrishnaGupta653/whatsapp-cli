@@ -8,7 +8,7 @@ import readline from 'readline';
 import fs from 'fs';
 import { getOrCreateClient as _getOrCreateClient, getState, getClient, destroyClient } from '../core/client.js';
 import { logger } from '../core/logger.js';
-import { SessionStore } from '../storage/session.js';
+import { getLastSyncLabel, SessionStore } from '../storage/session.js';
 import { createMessageStore } from '../storage/messages.js';
 import { getAuthDir, getLogFilePath, getProfile } from '../core/paths.js';
 
@@ -26,6 +26,10 @@ function _emitJson(value) {
 }
 
 export async function showStatus(opts = {}) {
+  if (opts.refresh) {
+    const client = await _getOrCreateClient();
+    if (client.waitForSync) await client.waitForSync({ timeoutMs: 15_000 });
+  }
   const state      = getState();
   const sessionMeta = SessionStore.load();
 
@@ -46,8 +50,12 @@ export async function showStatus(opts = {}) {
 
   const colorFn    = STATE_COLOR[state] || chalk.gray;
   const store      = await createMessageStore();
-  const dbStats    = await store.stats();
-  await store.close();
+  let dbStats;
+  try {
+    dbStats = await store.stats();
+  } finally {
+    await store.close();
+  }
 
   console.log('\n' + chalk.bold('  ─── Connection Status ───\n'));
   console.log(`  State:    ${colorFn.bold(state)}`);
@@ -72,10 +80,12 @@ export async function showStatus(opts = {}) {
     const since = Math.floor((Date.now() - sessionMeta.readyAt) / 60000);
     console.log(`  Uptime:   ${chalk.dim(since + ' minutes')}`);
   }
+  console.log(`  Last sync: ${chalk.dim(getLastSyncLabel())}`);
 
   console.log(`\n  ${chalk.bold('─── Local Database ───')}`);
   console.log(`  Messages: ${chalk.white(dbStats.total)}`);
   console.log(`  Chats:    ${chalk.white(dbStats.chats)}`);
+  console.log(`  Contacts: ${chalk.white(dbStats.contacts ?? 0)}`);
 
   const logFile = getLogFilePath();
   const logExists = fs.existsSync(logFile);
@@ -143,7 +153,7 @@ export async function logout(opts = {}) {
     authRemoved = true;
   }
 
-  SessionStore.clear();
+  await SessionStore.clear();
   if (!authRemoved) {
     logger.warn("Local logout was incomplete; saved session files remain.");
   } else {

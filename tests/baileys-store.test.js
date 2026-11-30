@@ -2,7 +2,7 @@
  * tests/baileys-store.test.js — Test Baileys data store
  */
 
-import { describe, test, expect, beforeEach } from 'vitest';
+import { describe, test, expect, beforeEach, vi } from 'vitest';
 import { BaileysDataStore } from '../src/core/baileys-store.js';
 import { serializeMessageKey } from '../src/core/baileys-compat.js';
 
@@ -55,6 +55,114 @@ describe('BaileysDataStore', () => {
     const message = { messageTimestamp: 1640995200 };
     store.indexMessage(message);
     expect(store.messages.size).toBe(0);
+  });
+
+  test('queues encoded messages and chat snapshots for persistence', () => {
+    const persistence = {
+      enqueueMessage: vi.fn(),
+      enqueueChat: vi.fn(),
+    };
+    const rawMessage = Buffer.from('encoded');
+    store = new BaileysDataStore({
+      persistence,
+      encodeRawMessage: () => rawMessage,
+    });
+    const message = {
+      key: {
+        remoteJid: '123@s.whatsapp.net',
+        id: 'msg-persist',
+        fromMe: false,
+      },
+      messageTimestamp: 1640995200,
+      message: { conversation: 'hello' },
+    };
+
+    store.indexMessage(message);
+
+    expect(persistence.enqueueMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'false_123@s.whatsapp.net_msg-persist',
+        body: 'hello',
+        rawMessage,
+      }),
+    );
+    expect(persistence.enqueueChat).toHaveBeenCalledWith(
+      expect.objectContaining({ id: '123@s.whatsapp.net' }),
+    );
+  });
+
+  test('hydrates cached state without queuing it again', () => {
+    const persistence = {
+      enqueueMessage: vi.fn(),
+      enqueueChat: vi.fn(),
+      enqueueContact: vi.fn(),
+    };
+    store = new BaileysDataStore({ persistence });
+    const message = {
+      key: {
+        remoteJid: '123@s.whatsapp.net',
+        id: 'msg-cached',
+        fromMe: false,
+      },
+      messageTimestamp: 1640995200,
+    };
+
+    store.hydrate({
+      chats: [{ id: '123@s.whatsapp.net', name: 'Alice' }],
+      contacts: [{ id: '123@s.whatsapp.net', name: 'Alice' }],
+      messages: [message],
+    });
+
+    expect(store.getMessagesForChat('123@s.whatsapp.net')).toEqual([message]);
+    expect(persistence.enqueueMessage).not.toHaveBeenCalled();
+    expect(persistence.enqueueChat).not.toHaveBeenCalled();
+    expect(persistence.enqueueContact).not.toHaveBeenCalled();
+  });
+
+  test('does not persist status-broadcast messages', () => {
+    const persistence = { enqueueMessage: vi.fn(), enqueueChat: vi.fn() };
+    store = new BaileysDataStore({
+      persistence,
+      encodeRawMessage: () => Buffer.from('encoded'),
+    });
+
+    store.indexMessage({
+      key: {
+        remoteJid: 'status@broadcast',
+        id: 'status-1',
+        fromMe: false,
+      },
+      messageTimestamp: 1640995200,
+      message: { conversation: 'status update' },
+    });
+
+    expect(persistence.enqueueMessage).not.toHaveBeenCalled();
+    expect(persistence.enqueueChat).not.toHaveBeenCalled();
+  });
+
+  test('persists phone-number mappings alongside LID contacts', () => {
+    const persistence = { enqueueContact: vi.fn() };
+    store = new BaileysDataStore({ persistence });
+    const lid = '123456789@lid';
+    const handlers = new Map();
+    store.bind({
+      on(event, handler) {
+        handlers.set(event, handler);
+      },
+    });
+    handlers.get("contacts.upsert")([{ id: lid, name: "Alice" }]);
+
+    handlers.get("lid-mapping.update")({
+      lid,
+      pn: '15550001111@s.whatsapp.net',
+    });
+
+    expect(persistence.enqueueContact).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        id: lid,
+        phoneJid: '15550001111@s.whatsapp.net',
+      }),
+    );
   });
 
   test('retrieves messages by serialized ID', () => {
